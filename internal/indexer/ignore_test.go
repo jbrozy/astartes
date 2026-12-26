@@ -56,3 +56,17 @@ func TestGitignore(t *testing.T) {
 		t.Error("file inside ignored dir must be ignored")
 	}
 }
+
+func TestGitignoreReinclude(t *testing.T) {
+	ig := newIgnorer(t.TempDir(), []string{"third_party/*", "!third_party/ours/"})
+	if ig.ignoredPath("third_party/ours/a.c", false) {
+		t.Error("third_party/ours must be re-included")
+	}
+	if !ig.ignoredPath("third_party/theirs/a.c", false) {
+		t.Error("third_party/theirs must stay ignored")
+	}
+	ig2 := newIgnorer(t.TempDir(), []string{"third_party/", "!third_party/ours/"})
+	if !ig2.ignoredPath("third_party/ours/a.c", false) {
+		t.Error("git cannot re-include inside an excluded directory")
+	}
+}

@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
 
@@ -48,6 +49,11 @@ func (w *walker) collectCalls(owner *model.Node, body *sitter.Node, env typeEnv,
 	var visit func(*sitter.Node)
 	visit = func(x *sitter.Node) {
 		if x == nil {
+			return
+		}
+		if x.Type() == "token_tree" && w.lang == LangRust {
+			// macro arguments are not parsed into expressions: scan the text
+			w.tokenTreeCalls(owner, x, env, seen)
 			return
 		}
 		if call, args, recv := fn(x, env); call != "" {
@@ -751,4 +757,49 @@ func (w *walker) goCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, bo
 		return field, args, true
 	}
 	return "", nil, false
+}
+
+var (
+	ttMethod = regexp.MustCompile(`(?:\b(self|[a-z_]\w*)\s*)?\.\s*([a-z_]\w*)\s*(?:::<[^>]*>)?\(`)
+	ttPath   = regexp.MustCompile(`\b([A-Z]\w*)::([a-z_]\w*)\s*\(`)
+	ttPlain  = regexp.MustCompile(`(?:^|[^.\w:])([a-z_]\w*)\s*\(`)
+)
+
+var rustKeywords = map[string]bool{"if": true, "while": true, "for": true, "match": true, "return": true, "fn": true, "move": true, "loop": true, "in": true, "as": true}
+
+// tokenTreeCalls extracts calls from Rust macro arguments (assert!(x.f()),
+// format!("{}", g()), vec![h()]) by scanning the token text.
+func (w *walker) tokenTreeCalls(owner *model.Node, tt *sitter.Node, env typeEnv, seen map[string]bool) {
+	txt := w.text(tt)
+	line := int(tt.StartPoint().Row) + 1
+	add := func(call string, off int, recv bool) {
+		if call == "" {
+			return
+		}
+		if !seen[call] && len(owner.Calls) < 120 {
+			seen[call] = true
+			owner.Calls = append(owner.Calls, call)
+		}
+		w.sites = append(w.sites, CallSite{Src: owner.ID, Call: call, Line: line + strings.Count(txt[:off], "\n"), NArgs: -1, Recv: recv})
+	}
+	for _, m := range ttMethod.FindAllStringSubmatchIndex(txt, -1) {
+		name := txt[m[4]:m[5]]
+		qual := ""
+		if m[2] >= 0 {
+			qual = env[txt[m[2]:m[3]]]
+		}
+		add(w.qualify(qual, name), m[0], true)
+	}
+	for _, m := range ttPath.FindAllStringSubmatchIndex(txt, -1) {
+		qual := txt[m[2]:m[3]]
+		if qual == "Self" {
+			qual = w.selfType
+		}
+		add(w.qualify(qual, txt[m[4]:m[5]]), m[0], false)
+	}
+	for _, m := range ttPlain.FindAllStringSubmatchIndex(txt, -1) {
+		if name := txt[m[2]:m[3]]; !rustKeywords[name] {
+			add(name, m[0], false)
+		}
+	}
 }

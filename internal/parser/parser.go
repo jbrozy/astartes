@@ -37,7 +37,7 @@ const (
 
 // Version changes whenever extraction output changes; a different stored
 // version triggers a full re-index.
-const Version = "11"
+const Version = "12"
 
 // maxBody caps the raw text kept per node for pattern detection.
 const maxBody = 32 * 1024

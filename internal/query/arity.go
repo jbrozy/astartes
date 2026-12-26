@@ -185,7 +185,8 @@ func (e *Engine) arityIssues(sites []store.Site) []string {
 				fits = true
 				break
 			}
-			lo, hi, ok := paramRange(t, s.Recv)
+			viaRecv := s.Recv || t != c // T(...) binds self like a receiver call
+			lo, hi, ok := paramRange(t, viaRecv)
 			if !ok {
 				fits = true
 				break

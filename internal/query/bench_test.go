@@ -1,13 +1,17 @@
 package query
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/astartes/astartes/internal/indexer"
 	"github.com/astartes/astartes/internal/model"
 	"github.com/astartes/astartes/internal/parser"
 	"github.com/astartes/astartes/internal/store"
@@ -23,29 +27,29 @@ import (
 
 // callee ground truth: function -> internal callees (ids)
 var truthCallees = map[string][]string{
-	"csrc/buffer.c#main":              {"csrc/buffer.c#buffer_create", "csrc/buffer.c#buffer_append", "csrc/buffer.c#buffer_free"},
-	"csrc/buffer.c#buffer_append":     {"csrc/buffer.c#grow"},
-	"csrc/buffer.c#buffer_create":     {"csrc/buffer.h#BUF_MAX"},
-	"rustsrc/lib.rs#Store::set":       {"rustsrc/lib.rs#MemBackend::put"},
-	"rustsrc/lib.rs#MemBackend::get":  {},
-	"rustsrc/lib.rs#tests::put_get":   {"rustsrc/lib.rs#StoreBuilder::new", "rustsrc/lib.rs#StoreBuilder::limit", "rustsrc/lib.rs#StoreBuilder::build", "rustsrc/lib.rs#Store::set"},
-	"pysrc/events.py#main":            {"pysrc/events.py#EventBus", "pysrc/events.py#EventBus.publish", "pysrc/events.py#Event"},
-	"pysrc/events.py#EventBus.publish": {"pysrc/events.py#Handler.handle"},
-	"pysrc/geometry.py#total":         {"pysrc/geometry.py#Report", "pysrc/geometry.py#Square", "pysrc/geometry.py#Report.add", "pysrc/geometry.py#Square.area", "pysrc/geometry.py#Report.area"},
-	"pysrc/geometry.py#Shape.describe": {"pysrc/geometry.py#Shape.area"},
+	"csrc/buffer.c#main":                    {"csrc/buffer.c#buffer_create", "csrc/buffer.c#buffer_append", "csrc/buffer.c#buffer_free"},
+	"csrc/buffer.c#buffer_append":           {"csrc/buffer.c#grow"},
+	"csrc/buffer.c#buffer_create":           {"csrc/buffer.h#BUF_MAX"},
+	"rustsrc/lib.rs#Store::set":             {"rustsrc/lib.rs#MemBackend::put"},
+	"rustsrc/lib.rs#MemBackend::get":        {},
+	"rustsrc/lib.rs#tests::put_get":         {"rustsrc/lib.rs#StoreBuilder::new", "rustsrc/lib.rs#StoreBuilder::limit", "rustsrc/lib.rs#StoreBuilder::build", "rustsrc/lib.rs#Store::set"},
+	"pysrc/events.py#main":                  {"pysrc/events.py#EventBus", "pysrc/events.py#EventBus.publish", "pysrc/events.py#Event"},
+	"pysrc/events.py#EventBus.publish":      {"pysrc/events.py#Handler.handle"},
+	"pysrc/geometry.py#total":               {"pysrc/geometry.py#Report", "pysrc/geometry.py#Square", "pysrc/geometry.py#Report.add", "pysrc/geometry.py#Square.area", "pysrc/geometry.py#Report.area"},
+	"pysrc/geometry.py#Shape.describe":      {"pysrc/geometry.py#Shape.area"},
 	"cppsrc/shapes.cpp#geo::Circle::accept": {},
 }
 
 // search ground truth: question -> expected id in the top results
 var truthSearch = map[string]string{
-	"grow the buffer capacity":           "csrc/buffer.c#grow",
-	"thread safe store":                  "rustsrc/lib.rs#Store",
-	"dispatch events to handlers":        "pysrc/events.py#EventBus",
-	"abstract shape interface":           "cppsrc/shapes.hpp#geo::Shape",
-	"create shape by name":               "cppsrc/shapes.cpp#geo::make_shape",
-	"persist bytes backend":              "rustsrc/lib.rs#Backend",
-	"errors returned by the store":       "rustsrc/lib.rs#StoreError",
-	"free buffer memory":                 "csrc/buffer.c#buffer_free",
+	"grow the buffer capacity":     "csrc/buffer.c#grow",
+	"thread safe store":            "rustsrc/lib.rs#Store",
+	"dispatch events to handlers":  "pysrc/events.py#EventBus",
+	"abstract shape interface":     "cppsrc/shapes.hpp#geo::Shape",
+	"create shape by name":         "cppsrc/shapes.cpp#geo::make_shape",
+	"persist bytes backend":        "rustsrc/lib.rs#Backend",
+	"errors returned by the store": "rustsrc/lib.rs#StoreError",
+	"free buffer memory":           "csrc/buffer.c#buffer_free",
 }
 
 func prf(pred, truth map[string]bool) (p, r float64) {
@@ -161,7 +165,54 @@ func TestBenchmark(t *testing.T) {
 	if astP < 0.95 || astR < 0.95 {
 		t.Errorf("call resolution regressed: precision %.2f recall %.2f", astP, astR)
 	}
-	if mrr < 0.7 {
+	if mrr < 0.9 {
 		t.Errorf("search MRR regressed: %.2f", mrr)
+	}
+}
+
+// TestTokenSavingsSelf measures, on this repository itself, how many
+// tokens an agent needs to understand a function: one context call versus
+// reading the files that contain the function, its callers and callees.
+func TestTokenSavingsSelf(t *testing.T) {
+	root, _ := filepath.Abs(filepath.Join("..", ".."))
+	ix, err := indexer.New(indexer.Options{Root: root, DBPath: filepath.Join(t.TempDir(), "self.db"), Logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	if _, err := ix.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e := New(ix)
+	fns, _ := e.st.AllOfKinds(model.KindFunction, model.KindMethod)
+	var picked []*model.Node
+	for _, f := range fns {
+		if strings.HasPrefix(f.Path, "internal/") && !strings.HasSuffix(f.Path, "_test.go") && f.Lines() >= 15 {
+			picked = append(picked, f)
+		}
+	}
+	sort.Slice(picked, func(i, j int) bool { return picked[i].ID < picked[j].ID })
+	step := max(1, len(picked)/25)
+	toolTok, readTok, n := 0, 0, 0
+	for i := 0; i < len(picked); i += step {
+		f := picked[i]
+		n++
+		toolTok += EstimateTokens(e.Context(nil, f.ID, 1500))
+		files := map[string]bool{f.Path: true}
+		for _, c := range e.callers([]*model.Node{f}, 50) {
+			files[c.Path] = true
+		}
+		for _, r := range e.resolveCalls(f, f.Calls) {
+			files[r[0].Path] = true
+		}
+		for p := range files {
+			data, _ := os.ReadFile(filepath.Join(root, p))
+			readTok += EstimateTokens(string(data))
+		}
+	}
+	ratio := float64(readTok) / float64(max(1, toolTok))
+	t.Logf("self: %d functions: astartes context %d tokens vs reading files %d tokens (%.1fx less)", n, toolTok, readTok, ratio)
+	if ratio < 5 {
+		t.Errorf("token savings regressed: %.1fx", ratio)
 	}
 }

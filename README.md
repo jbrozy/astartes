@@ -1,13 +1,13 @@
 # ASTartes
 
-An MCP server that lets language models understand a codebase with as few tokens as possible.
+An MCP server that lets language models understand and change a codebase with as few tokens as possible.
 
-Instead of grepping and reading whole files, the model asks questions that start broad and get more specific: repo → directory → file → type → function. Each answer is compact text with exact locations. Everything that can be answered statically (call graphs, references, dead code, impact of a change, patterns, cycles…) is computed by the server, so the model spends no tokens working it out.
+Instead of grepping and reading whole files, the model asks questions that start broad and get more specific: repo → directory → file → type → function. It can also request a complete working context for one target in a single call, with a token budget. Everything that can be decided statically is computed by the server: call graphs with type-aware resolution, references, dead code, change impact, argument-count mismatches, broken references after edits, cycles and patterns. The model spends no tokens on any of it.
 
 - **Languages:** C, C++, Rust, Python (plus Go, so the project can index itself)
-- **Fully local:** tree-sitter parsing, pure-Go SQLite, in-process embeddings. No external services, no model downloads, no network.
+- **Fully local:** tree-sitter parsing, pure-Go SQLite, in-process embeddings (feature hashing by default, or a local ONNX transformer model). No network access.
 - **Real-time:** a file watcher re-indexes only the files whose content changed (debounced, ~10–20 ms per update)
-- **Fast:** ~175 files in 0.6 s on a laptop; queries take milliseconds
+- **Measured:** on this repository, one `context` call costs **14.6× fewer tokens** than reading the files involved. Call resolution precision is **1.00** vs. 0.83 for name matching (see [Benchmark](#benchmark)).
 
 ## Quick start
 
@@ -19,75 +19,137 @@ claude mcp add astartes -- /path/to/bin/astartes serve -root .
 
 # or query from the shell (same engine as the MCP tools)
 bin/astartes overview
-bin/astartes explore internal/query
-bin/astartes describe Engine.Describe
+bin/astartes context Engine.Describe -budget 1500
+bin/astartes verify                 # after edits
 bin/astartes analyze summary
 ```
 
-The index lives in `<root>/.astartes/index.db`. It is a cache that is rebuilt automatically when the parser or schema version changes.
+The index lives in `<root>/.astartes/index.db`. It is a cache that is rebuilt automatically when the parser, schema or embedder changes.
 
 ## Tools
 
-Workflow: `overview` → `explore` → `search` / `find_symbol` → `describe` → `read_source` only when the body matters.
+Typical workflows:
+- **Understand a target:** `context(target)`, or step through `overview` → `explore` → `search`/`find_symbol` → `describe` → `read_source`.
+- **After editing:** `verify`.
 
 | Tool | Answers |
 |---|---|
-| `overview` | What is this repo? Languages, top-level dirs and files with summaries, entry points, most-called symbols, pattern counts |
-| `explore` | What's in this dir, file or type? Dirs list children with summaries. Files give an outline (imports, nested symbols with signatures and lines). Types list their members |
-| `search` | Where is X handled? Hybrid BM25 + vector search over names, docs, signatures and calls |
-| `find_symbol` | Where is `foo` defined or declared? |
-| `describe` | How does this function or type work? Signature, doc, modifiers, patterns, parent, resolved callees, callers, overrides, bases, implementors, members |
-| `read_source` | Numbered source of a symbol, or a line range |
-| `call_graph` | Transitive callees or callers as a tree |
-| `type_hierarchy` | Base classes and traits (up), derived types and implementors (down) |
+| `context` | Everything needed to work on a symbol (or a task description), packed into a token budget. Includes signature, doc, body, enclosing type, resolved callees, call sites with the calling line, repo types in the signature and small helper bodies. What doesn't fit is listed. Bodies already sent in this session are referenced instead of repeated |
+| `overview` | Languages, top-level dirs and files with summaries, entry points, most-called symbols, pattern counts |
+| `explore` | Dirs: children with summaries. Files: outline (imports, nested symbols with signatures and lines). Types: members |
+| `search` | Hybrid search: BM25 plus vector similarity over names, docs, signatures and calls |
+| `find_symbol` | Definitions and declarations by name |
+| `describe` | Signature, doc, modifiers, patterns, parent, resolved callees, callers, overrides, bases, implementors, members |
+| `read_source` | Numbered source of a symbol or a line range |
+| `call_graph` | Transitive callees or callers |
+| `type_hierarchy` | Bases and traits (up), derived types and implementors (down) |
 | `dependencies` | Imports of a file or dir (in-repo vs external), and who imports it |
-| `patterns` | Which design patterns and idioms are used? (singleton, factory, builder, observer, visitor, interface, RAII, error-result, concurrency, unsafe, …) |
-| `references` | Every occurrence of an identifier in code, with file, line and enclosing symbol. Replaces grep |
-| `impact` | What breaks if I change X? Callers by level, affected files, tests reaching it, overriders, importing files |
-| `analyze` | Static checks (below) |
+| `patterns` | Design patterns and idioms (singleton, factory, builder, observer, visitor, interface, RAII, error-result, concurrency, unsafe, …) |
+| `references` | Every occurrence of an identifier in code, with file, line and enclosing symbol |
+| `impact` | Callers by level, affected files, tests reaching the symbol, overriders, importing files |
+| `verify` | After edits: call sites with a wrong argument count, removed symbols that are still referenced, new import cycles, C/C++ decl/def mismatches, signature changes with caller counts, new unreferenced symbols. Covers changes since the last `verify`, or since a git ref (`since: "HEAD"`) |
+| `analyze` | Repo-wide static checks (below) |
 | `index_status` | Stats; force a re-sync |
 
-Targets accept the ids the tools print (`src/a.py#Cls.method`, `file:src/a.py`, `dir:src`), plain paths, `path:line` (the innermost symbol at that line) or symbol names.
+Every tool accepts `max_tokens` (answer cap, default 6000) and `fresh`. An answer identical to one already sent in this session is replaced by a one-line note unless `fresh=true`.
+
+Targets accept the ids the tools print (`src/a.py#Cls.method`, `file:src/a.py`, `dir:src`), plain paths, `path:line` or symbol names.
 
 ### Static checks (`analyze check=…`)
 
 | Check | Finds |
 |---|---|
 | `summary` | Counts for all checks |
-| `unused` | Functions, methods, macros and types never referenced. Scope-aware (Go unexported, C `static`, Python `_private`), and skips entry points, tests, overrides, trait impls, framework decorators and `extern "C"` |
-| `hotspots` | Highest complexity, longest functions, fan-in/fan-out, largest types |
-| `cycles` | Import/include cycles (Tarjan SCC). Go is checked at package level |
+| `unused` | Never-referenced functions, methods, macros and types. Scope- and language-aware; skips entry points, tests, overrides, trait impls, framework decorators and `extern "C"` |
+| `arity` | Call sites whose argument count no candidate target accepts. Handles defaults, variadics, `self`, constructors and macros |
+| `hotspots` | Complexity, length, fan-in/fan-out, largest types |
+| `cycles` | Import/include cycles (Tarjan SCC; Go at package level) |
 | `duplicates` | Functions with identical bodies |
 | `decl-mismatch` | C/C++ declarations whose parameters differ from the definition, and declarations that are never defined |
-| `undocumented` | Public API without doc comments (a doc on a header declaration counts for the definition) |
+| `undocumented` | Public API without docs |
 | `untested` | Public functions not reached from any test within 4 call levels |
 | `todos` | TODO / FIXME / HACK / XXX / BUG markers |
+
+## Configuration
+
+Optional: put `astartes.json` in the repository root (see [`astartes.example.json`](astartes.example.json); `//` comments are allowed). Settings:
+- `embedder`
+- `ignore`, with extra gitignore-style patterns
+- `max_file_size`
+- `languages`
+- `watch_debounce_ms`
+- `default_max_tokens`
+
+**Ignore rules** follow gitignore semantics:
+- every directory's `.gitignore`, plus `.git/info/exclude`, `.astartesignore` and the config patterns
+- `!` negation (the last match wins; deeper files override higher ones)
+- anchoring with `/`, `dir/`, `*`, `?`, `[…]`, `**` and `\` escapes
+
+Changing a `.gitignore` triggers a rescan.
+
+### Local embedding model
+
+The default `hashing` embedder needs no files. It handles identifiers, synonyms and typos well, but not paraphrases. For real semantic search, use a local ONNX model:
+
+1. Get the onnxruntime shared library, version **1.31.0** (the version `onnxruntime_go` is built against), from the [onnxruntime releases](https://github.com/microsoft/onnxruntime/releases), e.g. `onnxruntime-osx-arm64-1.31.0.tgz`.
+2. Download a BERT-style model with a WordPiece tokenizer: `model.onnx` plus `tokenizer.json` (or `vocab.txt`).
+3. Configure `embedder` as in the example.
+
+**Recommended model:** [`BAAI/bge-small-en-v1.5`](https://huggingface.co/BAAI/bge-small-en-v1.5), with files `onnx/model.onnx` and `tokenizer.json`, `pooling: "cls"`, and the query prefix from the example. It has 384 dimensions, runs fast on CPU, and is strong for its size. ASTartes embeds summaries, docs, signatures and split identifiers rather than raw code, so a strong general text model fits well; exact identifiers are covered by BM25 anyway.
+
+| Model | Size | Pooling | Notes |
+|---|---|---|---|
+| `BAAI/bge-small-en-v1.5` | 33M, 384d | `cls` | recommended |
+| `sentence-transformers/all-MiniLM-L6-v2` | 22M, 384d | `mean` | fastest, slightly weaker |
+| `intfloat/e5-small-v2` | 33M, 384d | `mean` | prefixes `"query: "` / `"passage: "` |
+
+Tokenizers other than WordPiece (BPE/SentencePiece, used by e.g. Jina code models) are not supported yet.
+
+With bge-small, indexing this repo (465 nodes) takes ~13 s once; after that, only changed files are re-embedded. In a paraphrase test (queries sharing no words with the code), bge found the right function first for questions where hashing did not, for example "how do we stop sending the same answer twice" → `Session.Dedupe`.
 
 ## How it works
 
 ```
 cmd/astartes        CLI + `serve` (MCP over stdio)
-internal/parser     tree-sitter walkers per language → nodes, calls, refs, TODOs
+internal/parser     tree-sitter walkers per language → nodes, call sites
+                    (line, arg count, inferred receiver type), refs, TODOs
 internal/patterns   heuristic pattern/idiom detection per file
 internal/indexer    incremental sync (mtime/size → sha256), parallel parsing,
-                    summaries, dir/repo tree, fsnotify watcher
-internal/embed      local feature-hashing embedder (identifier splitting,
-                    stemming, code synonyms, char trigrams), Embedder interface
-internal/store      SQLite (nodes, calls, bases, imports, refs, patterns, FTS5)
-                    + in-memory vector index
-internal/query      all lookups and analyses, rendered as compact text
+                    summaries, dir/repo tree, gitignore, symbol-level change
+                    log, fsnotify watcher
+internal/embed      hashing embedder, ONNX embedder + WordPiece tokenizer
+internal/store      SQLite (nodes, calls, callsites, bases, imports, refs,
+                    patterns, FTS5) + in-memory vector index
+internal/query      lookups, type evaluation, analyses, context packing,
+                    verify, session dedupe
 internal/mcpserver  MCP tool definitions
+internal/config     astartes.json
 ```
 
-**The tree.** Every node (repo, dir, file, namespace, class/struct/trait/enum, impl, function/method, declaration, macro, typedef) stores its scope chain, location, signature, doc and a short summary. Each one also carries modifiers, attributes, bases, calls, imports, detected patterns, complexity and a body hash. Summaries come from doc comments and AST structure, so generating them costs no LLM tokens.
+**Type-aware call resolution.** While parsing, every function gets a small type environment:
+- parameters and their annotations
+- `let x: T` / `T x;` / `var x T`
+- constructors and literals: `T(...)`, `T{...}`, `new T`, `make_unique<T>`
+- `self`/`this`, and Python `self.x = Foo()` fields
 
-**Call resolution.** Calls are recorded with their qualifier when one exists (`fmt.Sprintf`, `HashMap::new`, `Self::helper`, `std::move`, `module.func`). A qualified call only resolves to a symbol whose type, namespace, package or module matches. Unqualified receiver calls (`obj.method()`) fall back to matching by name, ranked by same file, then same directory, then same language.
+Receiver calls are recorded with the inferred type, or with a deferred expression such as `@field(Store,inner)::put` or `@ret(NewServer).Run`. At query time these are evaluated against the whole index: return types come from signatures, field types from member lists, wrappers (`Arc<Mutex<T>>`, `unique_ptr<T>`, `Option<T>`, …) are unwrapped, and base classes and traits are followed. Calls on library types (`strings.Builder.String`, `HashMap::get`) are recognised as external instead of matching a repo method with the same name. Receivers that cannot be inferred fall back to name matching, ranked by file, directory and language.
 
-**Search.** Results from FTS5/BM25 and cosine similarity are combined with reciprocal-rank fusion. The default embedder is deterministic and needs no model files. Implement `embed.Embedder` to plug in a neural model; the index re-embeds automatically when the embedder name changes.
+**Search** combines normalised BM25 and cosine scores. Lexical matching is weighted higher with the hashing embedder, semantic matching higher with a neural model.
+
+## Benchmark
+
+`go test ./internal/query -run 'Benchmark|TokenSavings' -v` runs against ground truth in `testdata/sample` (including deliberately ambiguous same-named methods) and against this repository. The tests fail if quality regresses.
+
+| Metric | ASTartes | Baseline |
+|---|---|---|
+| Call resolution precision / recall (11 functions, 5 languages) | **1.00 / 1.00** | name matching 0.83 / 1.00 |
+| Search MRR (8 questions, hashing embedder) | **1.00** (8/8 top-1) | — |
+| Tokens to understand 27 functions of this repo | **19.9k** | reading the files: 291.8k (**14.6×**) |
+
+`verify` and `arity` were also tested with injected bugs (missing arguments, extra arguments, removed but still-called functions, header/definition drift in C, Python and Rust). All were found, with no false positives on the clean samples, this repo and tree-sitter's C sources.
 
 ## Limitations
 
-- Call graphs, `unused` and `impact` are static and partly name-based. They don't do type inference, so dynamic dispatch through a variable of unknown type (`x.method()`) can match same-named methods. Reflection, callbacks registered at runtime and macro-generated code are only partly visible (identifiers inside macro bodies *are* counted as references).
+- Type inference is local and heuristic, not a full type checker. Generics, trait objects, macros generating code, reflection and runtime-registered callbacks are only partly visible. When a type cannot be inferred, resolution falls back to name matching.
 - `unused` for libraries reports the public API under `public`. Treat `private` hits as high confidence.
-- The embedder is lexical and semantic-ish (synonyms, n-grams), not neural.
-- `.gitignore` support is a simple subset (no negation).
+- The ONNX embedder supports WordPiece tokenizers only.

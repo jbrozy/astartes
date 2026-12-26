@@ -27,7 +27,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 // FileName is the configuration file name in the repository root.
@@ -112,19 +111,6 @@ func Load(root string) (Config, error) {
 		return c, fmt.Errorf("%s: unknown embedder type %q (want hashing or onnx)", FileName, c.Embedder.Type)
 	}
 	return c, nil
-}
-
-// LanguageEnabled reports whether a language is enabled (all by default).
-func (c Config) LanguageEnabled(lang string) bool {
-	if len(c.Languages) == 0 {
-		return true
-	}
-	for _, l := range c.Languages {
-		if strings.EqualFold(l, lang) {
-			return true
-		}
-	}
-	return false
 }
 
 // stripComments removes // line comments outside strings so the file can
