@@ -28,34 +28,47 @@ The index lives in `<root>/.astartes/index.db`. It is a cache that is rebuilt au
 
 ## Tools
 
-Typical workflows:
-- **Understand a target:** `context(target)`, or step through `overview` → `explore` → `search`/`find_symbol` → `describe` → `read_source`.
-- **After editing:** `verify`.
-
-| Tool | Answers |
+| Tool | Does |
 |---|---|
-| `context` | Everything needed to work on a symbol (or a task description), packed into a token budget. Includes signature, doc, body, enclosing type, resolved callees, call sites with the calling line, repo types in the signature and small helper bodies. What doesn't fit is listed. Bodies already sent in this session are referenced instead of repeated |
-| `overview` | Languages, top-level dirs and files with summaries, entry points, most-called symbols, pattern counts |
-| `explore` | Dirs: children with summaries. Files: outline (imports, nested symbols with signatures and lines). Types: members |
-| `search` | Hybrid search: BM25 plus vector similarity over names, docs, signatures and calls |
-| `find_symbol` | Definitions and declarations by name |
-| `describe` | Signature, doc, modifiers, patterns, parent, resolved callees, callers, overrides, bases, implementors, members |
-| `read_source` | Numbered source of a symbol or a line range |
-| `call_graph` | Transitive callees or callers |
-| `type_hierarchy` | Bases and traits (up), derived types and implementors (down) |
-| `dependencies` | Imports of a file or dir (in-repo vs external), and who imports it |
-| `patterns` | Design patterns and idioms (singleton, factory, builder, observer, visitor, interface, RAII, error-result, concurrency, unsafe, …) |
-| `references` | Every occurrence of an identifier in code, with line, enclosing symbol and the code line |
-| `impact` | Callers by level, affected files, tests reaching the symbol, overriders, importing files |
+| `references` | Every occurrence of an identifier in code, with line, enclosing symbol and the code line. The answer to "who calls this" |
+| `refactor` | Renames a symbol, or changes its parameters and all calls, in one step ([details](#refactoring)) |
+| `explore` | Without a target: repo overview. File or directory: outline with summaries. Symbol (or a task description): everything needed to work on it, packed into a token budget: signature, doc, body, resolved callees, call sites with the calling line, repo types in the signature, small helper bodies. `view` limits it to one aspect (below) |
+| `search` | Hybrid search: BM25 plus vector similarity over names, docs, signatures and calls. `by: "name"` or `"substring"` finds definitions by name |
 | `verify` | After edits: call sites with a wrong argument count, removed symbols that are still referenced, new import cycles, C/C++ decl/def mismatches, signature changes with caller counts, new unreferenced symbols. Covers changes since the last `verify`, or since a git ref (`since: "HEAD"`) |
-| `analyze` | Repo-wide static checks (below) |
-| `index_status` | Stats; force a re-sync |
+| `analyze` | Repo-wide static checks ([below](#static-checks-analyze-check)), design patterns, index statistics, re-sync |
 
-Claude Code loads `context` and `references` at session start and the other tools on demand (`anthropic/alwaysLoad`).
+Views of `explore`:
 
-Every tool accepts `max_tokens` (answer cap, default 6000) and `fresh`. An answer identical to one already sent in this session is replaced by a one-line note unless `fresh=true`.
+| `view` | Shows |
+|---|---|
+| `outline` | Children with signatures and lines (members of a type, symbols of a file) |
+| `source` | Numbered source of a symbol, or of a line range with `start` and `end` |
+| `describe` | Signature, doc, modifiers, patterns, parent, callees, callers, overrides, bases, implementors, members |
+| `callers`, `callees` | Transitive call graph |
+| `types` | Bases and traits (up), derived types and implementors (down) |
+| `imports` | Imports of a file or dir (in-repo vs external), and who imports it |
+| `impact` | Callers by level, affected files, tests reaching the symbol, overriders, importing files |
+
+Claude Code loads `references` and `refactor` at session start and the other tools on demand (`anthropic/alwaysLoad`), because every definition costs context in every session.
+
+`explore`, `search`, `verify` and `analyze` accept `max_tokens` (answer cap, default 6000). If a read-only answer is identical to one already sent in this session, a one-line note is sent instead; asking once more sends it again.
 
 Targets accept the ids the tools print (`src/a.py#Cls.method`, `file:src/a.py`, `dir:src`), plain paths, `path:line` or symbol names.
+
+### Refactoring
+
+```sh
+astartes refactor Context.requestHeader -rename headerValue
+astartes refactor ParseInternalKey -params '$*, bool strict' -args '$*, false'   # add a parameter
+astartes refactor uv__cloexec -params '$2, $1' -args '$2, $1'                    # swap two
+```
+
+`$1`, `$2` are the current parameters or arguments, `$*` all of them. One call changes the definition, declarations, overrides, imports and every call. Files are parsed again for exact positions, and each occurrence of the name is judged: it means the target, something else, or it is uncertain (for example `x.size()` when the type of `x` is unknown and two types have a `size`).
+
+- **Nothing is changed if anything is uncertain.** The answer lists those places; the next call decides with `uncertain: "skip"`, `"change"` or a list of places. `dry_run` only shows what would change.
+- **Refused** are changes that cannot work: names already taken in the same scope, entry points, tests, operators, methods prescribed by a foreign trait or base class, calls that pass `*args` where a position is needed.
+- **Afterwards** it lists the changed places, mentions left in comments, strings and docs, and what `verify` finds.
+- **Not visible to it** are names that only matter at runtime: reflection, a Python command named after its function, or a foreign Go interface that happens to need the method. It adds a note where it can tell.
 
 ### Static checks (`analyze check=…`)
 
@@ -131,7 +144,7 @@ ollama pull nomic-embed-text
 - **Prefixes** depend on the model; the ones above are for `nomic-embed-text`. Leave them out for `all-minilm`.
 - **Server:** set `url` to use another address. The default is `$OLLAMA_HOST`, then `http://127.0.0.1:11434`. With a remote server, symbol names, signatures, docs and summaries are sent to that machine.
 - **GPU check:** `astartes index` and `serve` log where the model runs, e.g. `embedder: nomic-embed-text on 100% GPU`. `ollama ps` shows the same.
-- **Outages:** Ollama must be running when ASTartes starts. If it fails later, indexing and text search keep working, and the missing embeddings are added by the next full sync (`index_status` can force one).
+- **Outages:** Ollama must be running when ASTartes starts. If it fails later, indexing and text search keep working, and the missing embeddings are added by the next full sync (`analyze` with `check: "reindex"` can force one).
 - `max_seq_len`, `pooling`, `tokenizer`, `runtime` and `dim` are not used; the model defines them.
 
 ## How it works

@@ -39,7 +39,7 @@ commands:
   overview
   explore [target] [-depth N]
   search <query> [-kind k,k] [-path P] [-lang L] [-limit N]
-  find <name> [-kind K] [-fuzzy]
+  find <name> [-kind k,k] [-fuzzy] [-path P] [-lang L]
   describe <target> [-source]
   source <target> [-start N -end M]
   callgraph <target> [-dir callees|callers|both] [-depth N]
@@ -50,6 +50,8 @@ commands:
   refs <identifier> [-path P]
   impact <target> [-depth N]
   context <target|task> [-budget N]
+  refactor <target> [-rename NEW] [-args TPL] [-params TPL] [-dry] [-uncertain skip|change|path:line,...]
+                                 rename a symbol or change its parameters and all calls; $1.. = current items, $* = all
   verify [-since GITREF]         static checks on changes since the last index run (or a git ref)
   status
 
@@ -68,7 +70,7 @@ func main() {
 	quiet := fs.Bool("quiet", false, "no progress logging")
 	depth := fs.Int("depth", 0, "depth")
 	limit := fs.Int("limit", 0, "result limit")
-	kind := fs.String("kind", "", "kind filter (comma separated for search)")
+	kind := fs.String("kind", "", "kind filter (comma separated)")
 	pathF := fs.String("path", "", "path prefix filter")
 	lang := fs.String("lang", "", "language filter")
 	fuzzy := fs.Bool("fuzzy", false, "fuzzy name match")
@@ -78,6 +80,11 @@ func main() {
 	dir := fs.String("dir", "both", "call graph direction")
 	budget := fs.Int("budget", 0, "token budget for context")
 	since := fs.String("since", "", "git ref for verify")
+	rename := fs.String("rename", "", "new name for refactor")
+	argsT := fs.String("args", "", "argument template for refactor")
+	paramsT := fs.String("params", "", "parameter template for refactor")
+	dry := fs.Bool("dry", false, "preview a refactoring")
+	uncertain := fs.String("uncertain", "", "what refactor does with uncertain sites")
 	args := parseInterspersed(fs, os.Args[2:])
 	arg := strings.Join(args, " ")
 
@@ -136,6 +143,10 @@ func main() {
 	}
 
 	var out string
+	var kinds []string
+	if *kind != "" {
+		kinds = strings.Split(*kind, ",")
+	}
 	switch cmd {
 	case "index", "status":
 		out = eng.Status()
@@ -144,13 +155,9 @@ func main() {
 	case "explore":
 		out = eng.Explore(arg, *depth)
 	case "search":
-		var kinds []string
-		if *kind != "" {
-			kinds = strings.Split(*kind, ",")
-		}
 		out = eng.Search(arg, query.SearchOptions{Kinds: kinds, Path: *pathF, Lang: *lang, Limit: *limit})
 	case "find":
-		out = eng.FindSymbol(arg, *kind, *fuzzy, *limit)
+		out = eng.FindSymbol(arg, *fuzzy, query.SearchOptions{Kinds: kinds, Path: *pathF, Lang: *lang, Limit: *limit})
 	case "describe":
 		out = eng.Describe(arg, *source)
 	case "source":
@@ -171,6 +178,17 @@ func main() {
 		out = eng.Impact(arg, *depth)
 	case "context":
 		out = eng.Context(nil, arg, *budget)
+	case "refactor":
+		o := query.RefactorOptions{Rename: *rename, DryRun: *dry, Uncertain: *uncertain}
+		fs.Visit(func(f *flag.Flag) { // an empty template is valid: no arguments
+			switch f.Name {
+			case "args":
+				o.Args = argsT
+			case "params":
+				o.Params = paramsT
+			}
+		})
+		out = eng.Refactor(ctx, nil, arg, o)
 	case "verify":
 		out = eng.Verify(ctx, nil, *since)
 	default:

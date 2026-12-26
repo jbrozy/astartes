@@ -259,12 +259,13 @@ func (p *packer) add(pri int, text string) {
 	p.items = append(p.items, packItem{pri: pri, ord: len(p.items), text: text})
 }
 
-// addBody adds a symbol's numbered source, or a reference to it when the
-// session already received it.
+// addBody adds a symbol's numbered source. Helper bodies the session already
+// received are only named; the target's own body is always sent, because the
+// client may have dropped the earlier answer from its context.
 func (p *packer) addBody(pri int, sess *Session, e *Engine, n *model.Node, label string) {
 	key := fmt.Sprintf("%s:%d-%d#%s", n.Path, n.StartLine, n.EndLine, n.Hash)
-	if sess.shownBody(key) {
-		p.add(pri, fmt.Sprintf("%s %s: (already shown in this session, %s)\n", label, n.ID, lines(n)))
+	if label == "helper" && sess.shownBody(key) {
+		p.add(pri, fmt.Sprintf("helper %s %s: shown earlier; explore it to see it again\n", n.ID, lines(n)))
 		return
 	}
 	ls := e.readLines(n.Path, n.StartLine, n.EndLine)
@@ -277,7 +278,7 @@ func (p *packer) addBody(pri int, sess *Session, e *Engine, n *model.Node, label
 		fmt.Fprintf(&b, "%d\t%s\n", n.StartLine+i, l)
 	}
 	p.items = append(p.items, packItem{pri: pri, ord: len(p.items), text: b.String(), bodyKey: key,
-		note: fmt.Sprintf("%s of %s (%d lines, ~%d tokens): read_source %s", label, n.ID, len(ls), EstimateTokens(b.String()), n.ID)})
+		note: fmt.Sprintf("%s of %s (%d lines, ~%d tokens): explore view=source %s", label, n.ID, len(ls), EstimateTokens(b.String()), n.ID)})
 }
 
 func (p *packer) render() string {

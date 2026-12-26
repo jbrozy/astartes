@@ -41,19 +41,24 @@ func (s *Session) Dedupe(key, out string) string {
 	s.calls++
 	h := sha256.Sum256([]byte(out))
 	if prev, ok := s.sent[key]; ok && prev.hash == h && len(out) > 200 {
-		return fmt.Sprintf("(unchanged since call #%d in this session; content omitted, pass fresh=true to resend)\n", prev.call)
+		delete(s.sent, key) // the client may have lost it: asking again resends
+		return fmt.Sprintf("(unchanged since call #%d in this session; repeat the call to get the content)\n", prev.call)
 	}
 	s.sent[key] = sentEntry{hash: h, call: s.calls}
 	return out
 }
 
+// shownBody reports whether a body was already sent. It says so only once: a
+// client that asks again may have dropped the body from its context.
 func (s *Session) shownBody(key string) bool {
 	if s == nil {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.bodies[key]
+	shown := s.bodies[key]
+	delete(s.bodies, key)
+	return shown
 }
 
 func (s *Session) markBody(key string) {
@@ -81,7 +86,7 @@ func Budget(out string, maxTokens int) string {
 		cut = limit
 	}
 	rest := strings.Count(out[cut:], "\n")
-	return out[:cut] + fmt.Sprintf("\n… truncated (%d more lines, ~%d tokens); narrow the query or raise max_tokens\n", rest, (len(out)-cut)/4)
+	return out[:cut] + fmt.Sprintf("\n… truncated (%d more lines, ~%d tokens); narrow it, e.g. by path, or raise max_tokens\n", rest, (len(out)-cut)/4)
 }
 
 // EstimateTokens approximates the token count of a text.

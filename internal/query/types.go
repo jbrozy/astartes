@@ -3,6 +3,7 @@ package query
 import (
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/astartes/astartes/internal/model"
@@ -82,7 +83,7 @@ func (e *Engine) qualMatch(qual string, n *model.Node) bool {
 	if strings.HasPrefix(qual, "@super(") {
 		t := strings.TrimSuffix(strings.TrimPrefix(qual, "@super("), ")")
 		for _, b := range e.allBases(t) {
-			if scopeNames(n)[b] {
+			if e.scopeNames(n)[b] {
 				return true
 			}
 		}
@@ -101,13 +102,16 @@ func (e *Engine) typeCovers(t string, n *model.Node) bool {
 	if t == external {
 		return false
 	}
-	names := scopeNames(n)
+	if n.Lang == "rust" && e.rustStd(t) {
+		return false
+	}
+	names := e.scopeNames(n)
 	seg := lastSeg(t)
 	if names[seg] {
 		if n.Lang == "go" {
 			if i := strings.LastIndex(t, "."); i >= 0 {
 				pkg := lastSeg(t[:i])
-				return pkg == path.Base(path.Dir(n.Path)) || names[pkg]
+				return pkg == e.goPackage(n) || names[pkg]
 			}
 		}
 		return true
@@ -118,6 +122,30 @@ func (e *Engine) typeCovers(t string, n *model.Node) bool {
 		}
 	}
 	return false
+}
+
+// rustStd reports whether a path such as io::Error starts in the standard
+// library and not in a module of the repository.
+func (e *Engine) rustStd(t string) bool {
+	first, _, ok := strings.Cut(strings.TrimPrefix(t, "::"), "::")
+	if !ok {
+		return false
+	}
+	switch first {
+	case "std", "core", "alloc":
+		return true
+	case "cell", "char", "cmp", "collections", "env", "ffi", "fmt", "fs", "hash", "io", "iter", "mem", "net", "num",
+		"ops", "path", "process", "ptr", "rc", "slice", "str", "string", "sync", "thread", "time":
+	default:
+		return false
+	}
+	files, _ := e.st.FilePaths()
+	for _, f := range files {
+		if strings.HasSuffix(f, ".rs") && (strings.TrimSuffix(path.Base(f), ".rs") == first || path.Base(path.Dir(f)) == first) {
+			return false
+		}
+	}
+	return !slices.ContainsFunc(e.inlineMods(), func(m *model.Node) bool { return m.Name == first })
 }
 
 // allBases returns the transitive bases of a type name.
@@ -311,7 +339,7 @@ func selfOf(n *model.Node) string {
 	return ""
 }
 
-var cDeclNoise = regexp.MustCompile(`\b(static|inline|virtual|explicit|constexpr|consteval|extern|friend|__attribute__\(\([^)]*\)\)|[A-Z_]+_EXPORT\w*|template\s*<[^>]*>)\s*`)
+var cDeclNoise = regexp.MustCompile(`\b(static|inline|virtual|explicit|constexpr|consteval|extern|friend|__attribute__\(\([^)]*\)\)|[A-Z][A-Z0-9_]*_(?:EXPORT\w*|EXTERN|API|PUBLIC|DECL|IMPORT|INLINE|UNUSED)|template\s*<[^>]*>)\s*`)
 
 // returnType extracts the (normalised) return type from a signature.
 func returnType(n *model.Node) string {

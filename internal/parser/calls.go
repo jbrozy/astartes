@@ -40,6 +40,69 @@ type calleeFn func(n *sitter.Node, env typeEnv) (string, *sitter.Node, bool)
 // typeEnv maps local variable names to type expressions.
 type typeEnv map[string]string
 
+// strictEnv marks an environment in which a variable that is given two
+// different types counts as untyped. Refactoring needs this: the index only
+// ranks candidates by the type, an edit relies on it.
+const strictEnv = "\x00strict"
+
+func (e typeEnv) set(name, typ string) {
+	if old, ok := e[name]; ok && old != typ && e[strictEnv] != "" {
+		typ = ""
+	}
+	e[name] = typ
+}
+
+func (w *walker) newEnv() typeEnv {
+	env := typeEnv{}
+	if w.scan != "" {
+		env[strictEnv] = "1"
+	}
+	return env
+}
+
+// memberType records the type of x in "x.name" for the scanned name.
+func (w *walker) memberType(n *sitter.Node, env typeEnv) {
+	var obj, name *sitter.Node
+	typ := ""
+	switch n.Type() {
+	case "selector_expression":
+		obj, name = n.ChildByFieldName("operand"), n.ChildByFieldName("field")
+	case "field_expression":
+		obj, name = n.ChildByFieldName("value"), n.ChildByFieldName("field")
+		if obj == nil {
+			obj = n.ChildByFieldName("argument")
+		}
+	case "attribute":
+		obj, name = n.ChildByFieldName("object"), n.ChildByFieldName("attribute")
+	default:
+		return
+	}
+	if obj == nil || name == nil {
+		return
+	}
+	if t := name.Type(); (t == "template_method" || t == "template_function") && name.NamedChildCount() > 0 {
+		name = name.NamedChild(0)
+	}
+	if w.text(name) != w.scan {
+		return
+	}
+	switch w.lang {
+	case LangGo:
+		typ = w.goOperandType(obj, env)
+	case LangC, LangCPP:
+		typ = w.cOperandType(obj, env)
+	case LangRust:
+		typ = w.rsOperandType(obj, env)
+	case LangPython:
+		if f := obj.ChildByFieldName("function"); obj.Type() == "call" && f != nil && w.text(f) == "super" {
+			typ = "@super(" + w.selfType + ")"
+		} else {
+			typ = w.pyOperandType(obj, env)
+		}
+	}
+	w.members[int(name.StartByte())] = typ
+}
+
 // collectCalls walks body, sets owner.Calls (deduplicated) and records call
 // sites.
 func (w *walker) collectCalls(owner *model.Node, body *sitter.Node, env typeEnv, fn calleeFn) {
@@ -59,6 +122,9 @@ func (w *walker) collectCalls(owner *model.Node, body *sitter.Node, env typeEnv,
 			// macro arguments are not parsed into expressions: scan the text
 			w.tokenTreeCalls(owner, x, env, seen)
 			return
+		}
+		if w.scan != "" {
+			w.memberType(x, env)
 		}
 		if call, args, recv := fn(x, env); call != "" {
 			if !seen[call] && len(owner.Calls) < 120 {
@@ -204,10 +270,10 @@ var transparentMethods = map[string]bool{
 // ---------------- Python ----------------
 
 func (w *walker) pyEnv(fn *sitter.Node) typeEnv {
-	env := typeEnv{}
+	env := w.newEnv()
 	if w.selfType != "" {
-		env["self"] = w.selfType
-		env["cls"] = w.selfType
+		env.set("self", w.selfType)
+		env.set("cls", w.selfType)
 	}
 	if params := fn.ChildByFieldName("parameters"); params != nil {
 		for i := 0; i < int(params.NamedChildCount()); i++ {
@@ -215,10 +281,10 @@ func (w *walker) pyEnv(fn *sitter.Node) typeEnv {
 			switch p.Type() {
 			case "typed_parameter":
 				if p.NamedChildCount() > 0 {
-					env[w.text(p.NamedChild(0))] = NormType(strings.Trim(w.text(p.ChildByFieldName("type")), `"'`))
+					env.set(w.text(p.NamedChild(0)), NormType(strings.Trim(w.text(p.ChildByFieldName("type")), `"'`)))
 				}
 			case "typed_default_parameter":
-				env[w.text(p.ChildByFieldName("name"))] = NormType(strings.Trim(w.text(p.ChildByFieldName("type")), `"'`))
+				env.set(w.text(p.ChildByFieldName("name")), NormType(strings.Trim(w.text(p.ChildByFieldName("type")), `"'`)))
 			}
 		}
 	}
@@ -234,18 +300,18 @@ func (w *walker) pyEnv(fn *sitter.Node) typeEnv {
 			left := x.ChildByFieldName("left")
 			if left != nil && left.Type() == "identifier" {
 				if t := x.ChildByFieldName("type"); t != nil {
-					env[w.text(left)] = NormType(strings.Trim(w.text(t), `"'`))
+					env.set(w.text(left), NormType(strings.Trim(w.text(t), `"'`)))
 				} else if r := x.ChildByFieldName("right"); r != nil {
-					if t := w.pyExprType(r, env); t != "" {
-						env[w.text(left)] = t
+					if t := w.pyExprType(r, env); t != "" || w.scan != "" {
+						env.set(w.text(left), t)
 					}
 				}
 			}
 		case "with_item":
 			// with Foo() as f:
 			if v := x.ChildByFieldName("value"); v != nil && v.Type() == "as_pattern" && v.NamedChildCount() >= 2 {
-				if t := w.pyExprType(v.NamedChild(0), env); t != "" {
-					env[w.text(v.NamedChild(int(v.NamedChildCount())-1))] = t
+				if t := w.pyExprType(v.NamedChild(0), env); t != "" || w.scan != "" {
+					env.set(w.text(v.NamedChild(int(v.NamedChildCount())-1)), t)
 				}
 			}
 		}
@@ -328,6 +394,9 @@ func (w *walker) pyCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, bo
 		if t := w.pyOperandType(obj, env); t != "" {
 			return w.qualify(t, attr), args, true
 		}
+		if obj != nil && obj.Type() == "identifier" && isTypeName(w.text(obj)) {
+			return w.qualify(w.text(obj), attr), args, false // Class.method(obj)
+		}
 		return attr, args, true
 	}
 	return "", nil, false
@@ -336,9 +405,9 @@ func (w *walker) pyCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, bo
 // ---------------- C / C++ ----------------
 
 func (w *walker) cEnv(fn *sitter.Node, fd *sitter.Node) typeEnv {
-	env := typeEnv{}
+	env := w.newEnv()
 	if w.selfType != "" {
-		env["this"] = w.selfType
+		env.set("this", w.selfType)
 	}
 	if fd != nil {
 		if params := fd.ChildByFieldName("parameters"); params != nil {
@@ -346,7 +415,7 @@ func (w *walker) cEnv(fn *sitter.Node, fd *sitter.Node) typeEnv {
 				p := params.NamedChild(i)
 				if p.Type() == "parameter_declaration" || p.Type() == "optional_parameter_declaration" {
 					if name := w.innermostName(p.ChildByFieldName("declarator")); name != "" {
-						env[name] = NormType(w.text(p.ChildByFieldName("type")))
+						env.set(name, NormType(w.text(p.ChildByFieldName("type"))))
 					}
 				}
 			}
@@ -374,10 +443,10 @@ func (w *walker) cEnv(fn *sitter.Node, fd *sitter.Node) typeEnv {
 				}
 				if isAuto && d.Type() == "init_declarator" {
 					if v := d.ChildByFieldName("value"); v != nil {
-						env[name] = w.cExprType(v, env)
+						env.set(name, w.cExprType(v, env))
 					}
 				} else if typ != "" {
-					env[name] = typ
+					env.set(name, typ)
 				}
 			}
 		}
@@ -416,7 +485,11 @@ func (w *walker) cOperandType(x *sitter.Node, env typeEnv) string {
 	case "this":
 		return w.selfType
 	case "identifier":
-		return env[w.text(x)]
+		t, local := env[w.text(x)]
+		if !local && w.lang == LangCPP {
+			return fieldOf(w.selfType, w.text(x)) // this-> omitted
+		}
+		return t
 	case "field_expression":
 		if t := w.cOperandType(x.ChildByFieldName("argument"), env); t != "" {
 			return fieldOf(t, w.text(x.ChildByFieldName("field")))
@@ -464,16 +537,16 @@ func (w *walker) cCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, boo
 // ---------------- Rust ----------------
 
 func (w *walker) rsEnv(fn *sitter.Node) typeEnv {
-	env := typeEnv{}
+	env := w.newEnv()
 	if w.selfType != "" {
-		env["self"] = w.selfType
+		env.set("self", w.selfType)
 	}
 	if params := fn.ChildByFieldName("parameters"); params != nil {
 		for i := 0; i < int(params.NamedChildCount()); i++ {
 			p := params.NamedChild(i)
 			if p.Type() == "parameter" {
 				if name := w.rsPatternName(p.ChildByFieldName("pattern")); name != "" {
-					env[name] = w.rsType(w.text(p.ChildByFieldName("type")))
+					env.set(name, w.rsType(w.text(p.ChildByFieldName("type"))))
 				}
 			}
 		}
@@ -490,10 +563,10 @@ func (w *walker) rsEnv(fn *sitter.Node) typeEnv {
 			name := w.rsPatternName(x.ChildByFieldName("pattern"))
 			if name != "" {
 				if t := x.ChildByFieldName("type"); t != nil {
-					env[name] = w.rsType(w.text(t))
+					env.set(name, w.rsType(w.text(t)))
 				} else if v := x.ChildByFieldName("value"); v != nil {
-					if t := w.rsExprType(v, env); t != "" {
-						env[name] = t
+					if t := w.rsExprType(v, env); t != "" || w.scan != "" {
+						env.set(name, t)
 					}
 				}
 			}
@@ -620,7 +693,7 @@ func (w *walker) rsCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, bo
 // goEnv types the parameters and locals of a function or function literal.
 // outer holds the variables a literal captures (nil for declarations).
 func (w *walker) goEnv(fn *sitter.Node, outer typeEnv) typeEnv {
-	env := typeEnv{}
+	env := w.newEnv()
 	maps.Copy(env, outer)
 	addParams := func(list *sitter.Node) {
 		if list == nil {
@@ -634,7 +707,7 @@ func (w *walker) goEnv(fn *sitter.Node, outer typeEnv) typeEnv {
 			t := NormType(w.text(p.ChildByFieldName("type")))
 			for j := 0; j < int(p.NamedChildCount()); j++ {
 				if c := p.NamedChild(j); c.Type() == "identifier" {
-					env[w.text(c)] = t
+					env.set(w.text(c), t)
 				}
 			}
 		}
@@ -656,15 +729,15 @@ func (w *walker) goEnv(fn *sitter.Node, outer typeEnv) typeEnv {
 				if right.NamedChildCount() == left.NamedChildCount() {
 					for i := 0; i < int(left.NamedChildCount()); i++ {
 						if l := left.NamedChild(i); l.Type() == "identifier" {
-							if t := w.goExprType(right.NamedChild(i), env); t != "" {
-								env[w.text(l)] = t
+							if t := w.goExprType(right.NamedChild(i), env); t != "" || w.scan != "" {
+								env.set(w.text(l), t)
 							}
 						}
 					}
 				} else if l := left.NamedChild(0); l.Type() == "identifier" {
 					// x, err := f()
-					if t := w.goExprType(right.NamedChild(0), env); t != "" {
-						env[w.text(l)] = t
+					if t := w.goExprType(right.NamedChild(0), env); t != "" || w.scan != "" {
+						env.set(w.text(l), t)
 					}
 				}
 			}
@@ -673,7 +746,7 @@ func (w *walker) goEnv(fn *sitter.Node, outer typeEnv) typeEnv {
 				nt := NormType(w.text(t))
 				for j := 0; j < int(x.NamedChildCount()); j++ {
 					if c := x.NamedChild(j); c.Type() == "identifier" {
-						env[w.text(c)] = nt
+						env.set(w.text(c), nt)
 					}
 				}
 			}
@@ -688,7 +761,7 @@ func (w *walker) goEnv(fn *sitter.Node, outer typeEnv) typeEnv {
 
 func (w *walker) goExprType(e *sitter.Node, env typeEnv) string {
 	switch e.Type() {
-	case "composite_literal":
+	case "composite_literal", "type_assertion_expression":
 		return NormType(w.text(e.ChildByFieldName("type")))
 	case "unary_expression":
 		if op := e.ChildByFieldName("operand"); op != nil {
@@ -730,8 +803,10 @@ func (w *walker) goOperandType(x *sitter.Node, env typeEnv) string {
 		if t := w.goOperandType(op, env); t != "" {
 			return fieldOf(t, field)
 		}
-	case "call_expression":
+	case "call_expression", "composite_literal", "unary_expression":
 		return w.goExprType(x, env)
+	case "type_assertion_expression":
+		return NormType(w.text(x.ChildByFieldName("type")))
 	case "parenthesized_expression":
 		if x.NamedChildCount() > 0 {
 			return w.goOperandType(x.NamedChild(0), env)
@@ -794,6 +869,9 @@ func (w *walker) tokenTreeCalls(owner *model.Node, tt *sitter.Node, env typeEnv,
 		qual := ""
 		if m[2] >= 0 {
 			qual = env[txt[m[2]:m[3]]]
+		}
+		if w.scan == name {
+			w.members[int(tt.StartByte())+m[4]] = qual
 		}
 		add(w.qualify(qual, name), m[0], true)
 	}

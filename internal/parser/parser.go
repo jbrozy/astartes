@@ -6,12 +6,14 @@
 package parser
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	sitter "github.com/smacker/go-tree-sitter"
@@ -37,7 +39,7 @@ const (
 
 // Version changes whenever extraction output changes; a different stored
 // version triggers a full re-index.
-const Version = "14"
+const Version = "15"
 
 // maxBody caps the raw text kept per node for pattern detection.
 const maxBody = 32 * 1024
@@ -231,13 +233,35 @@ func (p *Parser) Parse(ctx context.Context, lang Lang, relPath string, src []byt
 		return nil, fmt.Errorf("unsupported language %q", lang)
 	}
 	p.p.SetLanguage(tl)
-	tree, err := p.p.ParseCtx(ctx, nil, src)
+	masked, macros := maskMacros(lang, src)
+	tree, err := p.p.ParseCtx(ctx, nil, masked)
 	if err != nil {
 		return nil, err
 	}
 	defer tree.Close()
-	root := tree.RootNode()
+	w, file := newWalk(lang, relPath, src, tree.RootNode(), "")
+	refs, todos := w.collectRefs(tree.RootNode())
+	for _, m := range macros {
+		for _, t := range identTok.FindAllIndex(src[m[0]:m[1]], -1) {
+			name, ln := string(src[m[0]+t[0]:m[0]+t[1]]), 1+bytes.Count(src[:m[0]+t[0]], []byte("\n"))
+			r := refs[name]
+			if r == nil {
+				r = &Ref{}
+				refs[name] = r
+			}
+			r.Count++
+			if !slices.Contains(r.Lines, ln) && len(r.Lines) < maxRefLines {
+				r.Lines = append(r.Lines, ln)
+				slices.Sort(r.Lines)
+			}
+		}
+	}
+	return &Result{File: file, Symbols: w.out, Refs: refs, Todos: todos, Sites: w.sites}, nil
+}
 
+// newWalk extracts the symbols and call sites of a parsed file. With scan
+// set it also records the receiver types of all members with that name.
+func newWalk(lang Lang, relPath string, src []byte, root *sitter.Node, scan string) (*walker, *model.Node) {
 	sum := sha256.Sum256(src)
 	file := &model.Node{
 		ID:        FileID(relPath),
@@ -251,7 +275,7 @@ func (p *Parser) Parse(ctx context.Context, lang Lang, relPath string, src []byt
 		EndLine:   int(root.EndPoint().Row) + 1,
 		Hash:      hex.EncodeToString(sum[:]),
 	}
-	w := &walker{src: src, lang: lang, file: file, ids: map[string]int{}, pkgs: map[string]bool{}}
+	w := &walker{src: src, lang: lang, file: file, ids: map[string]int{}, pkgs: map[string]bool{}, scan: scan, members: map[int]string{}}
 	switch lang {
 	case LangPython:
 		w.sep = "."
@@ -267,8 +291,7 @@ func (p *Parser) Parse(ctx context.Context, lang Lang, relPath string, src []byt
 		w.golang(root, scope{parentID: file.ID})
 	}
 	file.Imports = dedupe(file.Imports)
-	refs, todos := w.collectRefs(root)
-	return &Result{File: file, Symbols: w.out, Refs: refs, Todos: todos, Sites: w.sites}, nil
+	return w, file
 }
 
 // FileID returns the node id of a file.
@@ -326,6 +349,10 @@ type walker struct {
 	// externC is set inside extern "C" { ... } blocks.
 	externC bool
 	sites   []CallSite
+	// scan is a member name whose receiver types go to members, by the byte
+	// offset of the name.
+	scan    string
+	members map[int]string
 }
 
 // qualify joins a qualifier and a name with the language separator.

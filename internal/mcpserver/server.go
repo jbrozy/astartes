@@ -7,7 +7,6 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -16,27 +15,19 @@ import (
 	"github.com/astartes/astartes/internal/query"
 )
 
-const instructions = `Index of this codebase (AST tree + local embeddings). It saves steps where text search needs several:
-- Who calls or uses X: references(name) lists every site with its enclosing function and code line. That is the whole answer; no grep and no opening the files.
-- How X works: context(symbol) gives body, callees and call sites in one call.
-- After changing a signature, or removing or renaming a symbol: verify finds broken call sites and dangling references.
+const instructions = `Index of this codebase (AST + embeddings).
+- Who calls or uses X: references(name). It is the whole answer, with enclosing functions and code lines; no grep and no opening the files.
+- Rename X, or change its parameters and all calls: refactor(target). One call instead of one edit per place.
+Both are loaded already. On demand via ToolSearch: explore (how X works: body, callees and call sites in one call; structure; callers, impact), search (by meaning or name), verify (after other edits: broken calls, dangling references), analyze (dead code, cycles, ...).
 Text search is as good for string literals. Open code you are about to edit with Read, since Edit requires it.
-More: overview, explore (structure), search (by meaning), find_symbol, describe, read_source, call_graph, impact, analyze (dead code, cycles, ...).
-Targets: ids as printed (path#Qual.name, file:path, dir:path), plain paths, path:line or symbol names.
-All tools: max_tokens caps the answer (default 6000); identical repeat answers are elided, fresh=true resends them.`
+Targets: ids as printed (path#Qual.name), paths, path:line or symbol names.`
 
 // upfront lists the tools Claude Code loads at session start instead of on
 // demand. Each costs context in every session, so only the most useful are here.
-var upfront = map[string]bool{"context": true, "references": true}
+var upfront = map[string]bool{"references": true, "refactor": true}
 
 // Version of the server.
-const Version = "0.2.0"
-
-// Common are options every tool accepts.
-type Common struct {
-	MaxTokens int  `json:"max_tokens,omitempty"`
-	Fresh     bool `json:"fresh,omitempty"`
-}
+const Version = "0.3.0"
 
 type server struct {
 	maxTokens int
@@ -46,11 +37,15 @@ type server struct {
 	sess      *query.Session
 }
 
-// tool registers a read-only tool whose handler renders text.
-func tool[In any](sv *server, name, desc string, common func(In) Common, run func(context.Context, In) string) {
-	t := &mcp.Tool{Name: name, Description: desc, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}
-	if upfront[name] {
+// tool registers a tool whose handler renders text. maxTokens returns the cap
+// the caller asked for, 0 for the default.
+func tool[In any](sv *server, t *mcp.Tool, maxTokens func(In) int, run func(context.Context, In) string) {
+	if upfront[t.Name] {
 		t.Meta = mcp.Meta{"anthropic/alwaysLoad": true}
+	}
+	readOnly := t.Annotations == nil
+	if readOnly {
+		t.Annotations = &mcp.ToolAnnotations{ReadOnlyHint: true}
 	}
 	mcp.AddTool(sv.s, t,
 		func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
@@ -58,14 +53,13 @@ func tool[In any](sv *server, name, desc string, common func(In) Common, run fun
 			sv.ix.WaitReady(c)
 			cancel()
 			out := run(ctx, in)
-			opts := common(in)
-			if !opts.Fresh {
+			if readOnly {
 				key, _ := json.Marshal(in)
-				out = sv.sess.Dedupe(name+string(key), out)
+				out = sv.sess.Dedupe(t.Name+string(key), out)
 			}
-			max := opts.MaxTokens
-			if max <= 0 {
-				max = sv.maxTokens
+			max := sv.maxTokens
+			if n := maxTokens(in); n > 0 {
+				max = n
 			}
 			out = query.Budget(out, max)
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out}}}, nil, nil
@@ -86,186 +80,103 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 		sess:      query.NewSession(),
 	}
 
-	type contextIn struct {
-		Target string `json:"target" jsonschema:"symbol/file/dir or task description"`
-		Budget int    `json:"budget,omitempty" jsonschema:"default 1500"`
-		Common
-	}
-	tool(sv, "context", "Working context in one call, within a token budget: signature, doc, body, parent type, resolved callees, call sites with their lines, types in the signature, small helper bodies. Skips bodies already sent this session.",
-		func(i contextIn) Common { return i.Common },
-		func(ctx context.Context, in contextIn) string { return eng.Context(sv.sess, in.Target, in.Budget) })
-
-	type overviewIn struct{ Common }
-	tool(sv, "overview", "Repo summary: languages, top-level dirs/files with summaries, entry points, most-called symbols, pattern counts. Start here.",
-		func(i overviewIn) Common { return i.Common },
-		func(ctx context.Context, in overviewIn) string { return eng.Overview() })
-
-	type exploreIn struct {
-		Target string `json:"target,omitempty" jsonschema:"id, path or symbol; empty = repo root"`
-		Depth  int    `json:"depth,omitempty" jsonschema:"levels; default 1 for dirs, 3 for files/types"`
-		Common
-	}
-	tool(sv, "explore", "Drill down: dir → subdirs/files with summaries; file → outline (imports, nested symbols with signatures and lines); type → members.",
-		func(i exploreIn) Common { return i.Common },
-		func(ctx context.Context, in exploreIn) string { return eng.Explore(in.Target, in.Depth) })
-
-	type searchIn struct {
-		Query string   `json:"query" jsonschema:"natural language or identifiers"`
-		Kinds []string `json:"kinds,omitempty" jsonschema:"function method class struct trait enum macro file dir ..."`
-		Path  string   `json:"path,omitempty" jsonschema:"prefix"`
-		Lang  string   `json:"lang,omitempty" jsonschema:"c cpp rust python go"`
-		Limit int      `json:"limit,omitempty" jsonschema:"default 10"`
-		Common
-	}
-	tool(sv, "search", "Hybrid semantic + keyword search over symbols, files and dirs (docs, names, signatures, calls).",
-		func(i searchIn) Common { return i.Common },
-		func(ctx context.Context, in searchIn) string {
-			return eng.Search(in.Query, query.SearchOptions{Kinds: in.Kinds, Path: in.Path, Lang: in.Lang, Limit: in.Limit})
-		})
-
-	type findIn struct {
-		Name  string `json:"name" jsonschema:"plain or qualified"`
-		Kind  string `json:"kind,omitempty"`
-		Fuzzy bool   `json:"fuzzy,omitempty" jsonschema:"substring match"`
-		Limit int    `json:"limit,omitempty"`
-		Common
-	}
-	tool(sv, "find_symbol", "Find definitions/declarations by name.",
-		func(i findIn) Common { return i.Common },
-		func(ctx context.Context, in findIn) string {
-			return eng.FindSymbol(in.Name, in.Kind, in.Fuzzy, in.Limit)
-		})
-
-	type describeIn struct {
-		Target string `json:"target"`
-		Source bool   `json:"source,omitempty" jsonschema:"include source code"`
-		Common
-	}
-	tool(sv, "describe", "One symbol: signature, doc, modifiers, patterns, parent, resolved callees, callers, overrides; for types bases/members/impls.",
-		func(i describeIn) Common { return i.Common },
-		func(ctx context.Context, in describeIn) string { return eng.Describe(in.Target, in.Source) })
-
-	type sourceIn struct {
-		Target   string `json:"target" jsonschema:"symbol/file; file path when start is set"`
-		Start    int    `json:"start,omitempty"`
-		End      int    `json:"end,omitempty"`
-		MaxLines int    `json:"max_lines,omitempty" jsonschema:"default 200"`
-		Common
-	}
-	tool(sv, "read_source", "Numbered source of a symbol or file range. Use only when the body matters.",
-		func(i sourceIn) Common { return i.Common },
-		func(ctx context.Context, in sourceIn) string {
-			return eng.Source(in.Target, in.Start, in.End, in.MaxLines)
-		})
-
-	type graphIn struct {
-		Target    string `json:"target"`
-		Direction string `json:"direction,omitempty" jsonschema:"callees | callers | both (default)"`
-		Depth     int    `json:"depth,omitempty" jsonschema:"default 2, max 5"`
-		Common
-	}
-	tool(sv, "call_graph", "Transitive callees/callers of a function as a tree.",
-		func(i graphIn) Common { return i.Common },
-		func(ctx context.Context, in graphIn) string { return eng.CallGraph(in.Target, in.Direction, in.Depth) })
-
-	type hierIn struct {
-		Target string `json:"target" jsonschema:"type name or id"`
-		Depth  int    `json:"depth,omitempty"`
-		Common
-	}
-	tool(sv, "type_hierarchy", "Bases/traits (up) and derived types/implementors (down) of a type.",
-		func(i hierIn) Common { return i.Common },
-		func(ctx context.Context, in hierIn) string { return eng.TypeHierarchy(in.Target, in.Depth) })
-
-	type depIn struct {
-		Target string `json:"target"`
-		Common
-	}
-	tool(sv, "dependencies", "Imports of a file/dir (repo files vs external) and the files importing it.",
-		func(i depIn) Common { return i.Common },
-		func(ctx context.Context, in depIn) string { return eng.Dependencies(in.Target) })
-
-	type patIn struct {
-		Pattern string `json:"pattern,omitempty" jsonschema:"e.g. singleton factory builder observer visitor interface raii error-result concurrency test; empty = list all"`
-		Path    string `json:"path,omitempty" jsonschema:"prefix"`
-		Limit   int    `json:"limit,omitempty"`
-		Common
-	}
-	tool(sv, "patterns", "Detected design patterns/idioms with counts/examples, or all occurrences of one.",
-		func(i patIn) Common { return i.Common },
-		func(ctx context.Context, in patIn) string { return eng.Patterns(in.Pattern, in.Path, in.Limit) })
-
-	type analyzeIn struct {
-		Check string `json:"check,omitempty"`
-		Path  string `json:"path,omitempty" jsonschema:"prefix"`
-		Limit int    `json:"limit,omitempty" jsonschema:"default 40"`
-		Common
-	}
-	tool(sv, "analyze", "Repo-wide static checks. check: summary (counts) | unused (dead code) | hotspots (complexity) | cycles (imports) | duplicates (bodies) | arity (argument-count mismatches) | decl-mismatch (C/C++ decl/def) | undocumented | untested (public API) | todos",
-		func(i analyzeIn) Common { return i.Common },
-		func(ctx context.Context, in analyzeIn) string { return eng.Analyze(in.Check, in.Path, in.Limit) })
-
 	type refsIn struct {
 		Name  string `json:"name"`
 		Path  string `json:"path,omitempty" jsonschema:"prefix"`
 		Limit int    `json:"limit,omitempty" jsonschema:"default 100"`
-		Common
 	}
-	tool(sv, "references", "Find all callers/usages of a function, type or variable: every occurrence in code (not comments/strings) with line, enclosing function and code line. One call instead of grep plus reading each file.",
-		func(i refsIn) Common { return i.Common },
+	tool(sv, &mcp.Tool{Name: "references", Description: "Find all callers/usages of a function, type or variable: every occurrence in code (not comments/strings) with line, enclosing function and code line. One call instead of grep plus reading each file."},
+		func(refsIn) int { return 0 },
 		func(ctx context.Context, in refsIn) string { return eng.References(in.Name, in.Path, in.Limit) })
 
-	type impactIn struct {
-		Target string `json:"target"`
-		Depth  int    `json:"depth,omitempty" jsonschema:"caller levels, default 3"`
-		Common
+	type refactorIn struct {
+		Target    string  `json:"target" jsonschema:"symbol name or id"`
+		Rename    string  `json:"rename,omitempty" jsonschema:"new name"`
+		Params    *string `json:"params,omitempty" jsonschema:"new parameter list; $1 $2 are the current parameters, $* all of them: \"$*, strict bool\""`
+		Args      *string `json:"args,omitempty" jsonschema:"new arguments of every call: \"$*, false\", \"$2, $1\""`
+		Uncertain string  `json:"uncertain,omitempty" jsonschema:"answer to a refusal: skip | change | what to change (path:line, ...)"`
+		DryRun    bool    `json:"dry_run,omitempty" jsonschema:"preview"`
 	}
-	tool(sv, "impact", "Change impact of a symbol: transitive callers by level, affected files, tests reaching it, overriders/implementors, files importing its file.",
-		func(i impactIn) Common { return i.Common },
-		func(ctx context.Context, in impactIn) string { return eng.Impact(in.Target, in.Depth) })
+	tool(sv, &mcp.Tool{Name: "refactor", Annotations: &mcp.ToolAnnotations{Title: "Refactor"},
+		Description: "Rename a function, method, type or macro, or change its parameters (add, remove, reorder), in all files at once: definition, declarations, overrides, imports and every call. Use it instead of editing each place. Changes nothing and lists the sites if any is ambiguous."},
+		func(refactorIn) int { return 0 },
+		func(ctx context.Context, in refactorIn) string {
+			ix.Sync(ctx)
+			return eng.Refactor(ctx, sv.sess, in.Target, query.RefactorOptions{Rename: in.Rename, Params: in.Params, Args: in.Args,
+				DryRun: in.DryRun, Uncertain: in.Uncertain})
+		})
+
+	type exploreIn struct {
+		Target    string `json:"target,omitempty" jsonschema:"symbol, file, dir, path:line or a task description; empty = repo overview"`
+		View      string `json:"view,omitempty" jsonschema:"outline | source | describe | callers | callees | types | imports | impact"`
+		Depth     int    `json:"depth,omitempty" jsonschema:"levels of outline, callers, callees, types, impact"`
+		Start     int    `json:"start,omitempty" jsonschema:"first line, for source"`
+		End       int    `json:"end,omitempty"`
+		MaxTokens int    `json:"max_tokens,omitempty" jsonschema:"default 1500 for symbols, else 6000"`
+	}
+	tool(sv, &mcp.Tool{Name: "explore", Description: "Understand code without opening files. Symbol: signature, doc, body, callees, call sites and related types in one answer. File or dir: outline with summaries. view shows one aspect only: outline (members), source (numbered lines), describe (signature, doc, relations), callers/callees (transitive), types (bases and implementors), imports, impact (what a change affects, tests included)."},
+		func(in exploreIn) int { return in.MaxTokens },
+		func(ctx context.Context, in exploreIn) string {
+			return eng.Show(sv.sess, in.Target, query.ShowOptions{View: in.View, Depth: in.Depth, Start: in.Start, End: in.End, Budget: in.MaxTokens})
+		})
+
+	type searchIn struct {
+		Query     string   `json:"query" jsonschema:"natural language or identifiers"`
+		By        string   `json:"by,omitempty" jsonschema:"meaning (default) | name (exact) | substring (of a name)"`
+		Kinds     []string `json:"kinds,omitempty" jsonschema:"function method class struct trait enum macro file dir ..."`
+		Path      string   `json:"path,omitempty" jsonschema:"prefix"`
+		Lang      string   `json:"lang,omitempty" jsonschema:"c cpp rust python go"`
+		Limit     int      `json:"limit,omitempty" jsonschema:"default 10"`
+		MaxTokens int      `json:"max_tokens,omitempty"`
+	}
+	tool(sv, &mcp.Tool{Name: "search", Description: "Find symbols, files and dirs by meaning (semantic + keyword search over docs, names, signatures, calls) or definitions by name."},
+		func(in searchIn) int { return in.MaxTokens },
+		func(ctx context.Context, in searchIn) string {
+			o := query.SearchOptions{Kinds: in.Kinds, Path: in.Path, Lang: in.Lang, Limit: in.Limit}
+			if in.By == "name" || in.By == "substring" {
+				return eng.FindSymbol(in.Query, in.By == "substring", o)
+			}
+			return eng.Search(in.Query, o)
+		})
 
 	type verifyIn struct {
-		Since string `json:"since,omitempty" jsonschema:"git ref to diff against (e.g. HEAD); default: last verify"`
-		Common
+		Since     string `json:"since,omitempty" jsonschema:"git ref to diff against (e.g. HEAD); default: last verify"`
+		MaxTokens int    `json:"max_tokens,omitempty"`
 	}
-	tool(sv, "verify", "After edits: checks changed code for call-site argument-count mismatches, removed symbols still referenced, new import cycles, C/C++ decl/def mismatches; lists signature changes with caller counts.",
-		func(i verifyIn) Common { return i.Common },
+	tool(sv, &mcp.Tool{Name: "verify", Description: "After edits: checks changed code for call-site argument-count mismatches, removed symbols still referenced, new import cycles, C/C++ decl/def mismatches; lists signature changes with caller counts."},
+		func(in verifyIn) int { return in.MaxTokens },
 		func(ctx context.Context, in verifyIn) string {
 			// make sure the latest edits are indexed (the watcher debounces)
 			ix.Sync(ctx)
 			return eng.Verify(ctx, sv.sess, in.Since)
 		})
 
-	type statusIn struct {
-		Reindex bool   `json:"reindex,omitempty" jsonschema:"incremental sync now"`
-		Paths   string `json:"paths,omitempty" jsonschema:"comma-separated paths to re-index"`
-		Common
+	type analyzeIn struct {
+		Check     string `json:"check,omitempty"`
+		Pattern   string `json:"pattern,omitempty" jsonschema:"for patterns: list all places of one, e.g. singleton factory observer visitor raii concurrency"`
+		Path      string `json:"path,omitempty" jsonschema:"prefix"`
+		Limit     int    `json:"limit,omitempty" jsonschema:"default 40"`
+		MaxTokens int    `json:"max_tokens,omitempty"`
 	}
-	tool(sv, "index_status", "Index statistics; can force a re-sync (normally automatic via file watcher).",
-		func(i statusIn) Common { return i.Common },
-		func(ctx context.Context, in statusIn) string {
-			msg := ""
-			switch {
-			case in.Paths != "":
-				var ps []string
-				for _, p := range strings.Split(in.Paths, ",") {
-					if p = strings.TrimSpace(p); p != "" {
-						ps = append(ps, p)
-					}
-				}
-				rep, err := ix.SyncPaths(ctx, ps)
-				if err != nil {
-					return "error: " + err.Error()
-				}
-				msg = rep.String() + "\n"
-			case in.Reindex:
+	tool(sv, &mcp.Tool{Name: "analyze", Description: "Repo-wide static checks. check: summary (counts) | unused (dead code) | hotspots (complexity) | cycles (imports) | duplicates (bodies) | arity (argument-count mismatches) | decl-mismatch (C/C++ decl/def) | undocumented | untested (public API) | todos | patterns (design patterns, idioms) | index (index statistics) | reindex (normally automatic)"},
+		func(in analyzeIn) int { return in.MaxTokens },
+		func(ctx context.Context, in analyzeIn) string {
+			switch in.Check {
+			case "patterns":
+				return eng.Patterns(in.Pattern, in.Path, in.Limit)
+			case "index":
+				return eng.Status()
+			case "reindex":
 				rep, err := ix.Sync(ctx)
+				if in.Path != "" {
+					rep, err = ix.SyncPaths(ctx, []string{in.Path})
+				}
 				if err != nil {
 					return "error: " + err.Error()
 				}
-				msg = rep.String() + "\n"
+				return rep.String() + "\n" + eng.Status()
 			}
-			return msg + eng.Status()
+			return eng.Analyze(in.Check, in.Path, in.Limit)
 		})
 	return sv.s
 }

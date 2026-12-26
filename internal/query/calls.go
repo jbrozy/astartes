@@ -1,7 +1,10 @@
 package query
 
 import (
+	"os"
 	"path"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -28,7 +31,7 @@ func lastSeg(q string) string {
 
 // scopeNames returns the qualifier names under which n can be called:
 // enclosing types/namespaces, its Go package, its Python/Rust module.
-func scopeNames(n *model.Node) map[string]bool {
+func (e *Engine) scopeNames(n *model.Node) map[string]bool {
 	out := map[string]bool{"crate": true, "super": true, "self": true}
 	sep := "::"
 	if n.Lang == "go" || n.Lang == "python" {
@@ -40,7 +43,7 @@ func scopeNames(n *model.Node) map[string]bool {
 	}
 	switch n.Lang {
 	case "go":
-		out[path.Base(path.Dir(n.Path))] = true
+		out[e.goPackage(n)] = true
 	case "python", "rust":
 		base := strings.TrimSuffix(path.Base(n.Path), path.Ext(n.Path))
 		if base == "__init__" || base == "mod" || base == "lib" {
@@ -50,6 +53,26 @@ func scopeNames(n *model.Node) map[string]bool {
 	}
 	return out
 }
+
+// goPackage is the name under which other packages use n's package. For the
+// repository root it comes from go.mod.
+func (e *Engine) goPackage(n *model.Node) string {
+	dir := path.Dir(n.Path)
+	if dir != "." {
+		return path.Base(dir)
+	}
+	e.rootOnce.Do(func() {
+		e.rootPkg = "."
+		if b, err := os.ReadFile(filepath.Join(e.ix.Root(), "go.mod")); err == nil {
+			if m := goModule.FindSubmatch(b); m != nil {
+				e.rootPkg = parser.GoPackageName(string(m[1]))
+			}
+		}
+	})
+	return e.rootPkg
+}
+
+var goModule = regexp.MustCompile(`(?m)^module\s+"?([^\s"]+)`)
 
 // callers returns the symbols that call any of targets, honouring call
 // qualifiers.
@@ -153,7 +176,7 @@ func (e *Engine) resolveCalls(from *model.Node, calls []string) map[string][]*mo
 			if t, ok := e.evalType(qual, from.Lang, 0); ok {
 				var direct []*model.Node
 				for _, s := range cands {
-					if scopeNames(s)[lastSeg(t)] {
+					if e.scopeNames(s)[lastSeg(t)] {
 						direct = append(direct, s)
 					}
 				}

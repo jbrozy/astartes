@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A/B test: Claude Code with and without ASTartes on pinned open-source repos.
 
-  run.py validate            check tasks: mutations break the tests, answers exist
+  run.py validate            check tasks: mutations break the tests, answers exist, reference solutions pass
   run.py run [options]       run the agents (costs money); resumes in --out
   run.py report --out DIR    summarise results
 """
@@ -35,6 +35,10 @@ Use the bare function name without class, namespace or receiver."""
 FIX_FORMAT = """
 
 Edit the source directly. Do not build or run tests; the fix is tested afterwards. Do not change tests."""
+REFACTOR_FORMAT = """
+
+Edit the source directly. Do not build or run tests; the result is checked afterwards."""
+FORMATS = {"fix": FIX_FORMAT, "refactor": REFACTOR_FORMAT}
 
 
 def sh(cmd, cwd=None, env=None, timeout=1800):
@@ -69,7 +73,7 @@ def source(cache, name):
 def workspace(cache, task, dst, mutate=True):
     """Copy of the repo with the bug injected and a history that hides it."""
     src = source(cache, task["repo"])
-    shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns(".git", ".gitmodules"))
+    shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns(".git", ".gitmodules", ".astartes"))
     for rel in task.get("check_only", []):
         shutil.rmtree(dst / rel)
     m = task.get("mutation")
@@ -95,6 +99,57 @@ def rust_path():
         if rustc and sh([rustc, "-vV"]).returncode == 0:
             return path
     sys.exit("no working rustc found")
+
+
+def sources(ws, pattern):
+    """Files of the repo itself, without .git, .claude and the like."""
+    return [f for f in ws.glob(pattern) if f.is_file() and not any(p.startswith(".") for p in f.relative_to(ws).parts)]
+
+
+def solve(task, ws):
+    """Apply the reference solution of a refactoring."""
+    for rule in task["solution"]:
+        for f in sources(ws, rule["glob"]):
+            old = f.read_text()
+            new = re.sub(rule["pattern"], rule["repl"], old)
+            if new != old:
+                f.write_text(new)
+
+
+def calls(ws, spec):
+    """All name(...) texts per file, without comments and whitespace."""
+    out = {}
+    for f in sources(ws, spec["glob"]):
+        text = re.sub(r"/\*.*?\*/|//[^\n]*", "", f.read_text(), flags=re.S)
+        for m in re.finditer(r"\b(?:%s)\s*\(" % "|".join(spec["names"]), text):
+            depth, i = 1, m.end()
+            while depth and i < len(text):
+                depth += {"(": 1, ")": -1}.get(text[i], 0)
+                i += 1
+            call = re.sub(r"\s+", "", text[m.start():i])
+            if not re.search(spec.get("ignore", "$^"), call):
+                out.setdefault(str(f.relative_to(ws)), []).append(call)
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def check_refactor(cache, task, ws):
+    """Compare the code with the reference solution, then build it. Returns (ok, log)."""
+    for rule in task.get("absent", []):
+        for f in sources(ws, rule["glob"]):
+            if m := re.search(rule["pattern"], f.read_text()):
+                return False, f"{f.relative_to(ws)} still contains {m.group()}"
+    if spec := task.get("equal_calls"):
+        ref = pathlib.Path(tempfile.mkdtemp(prefix="ab-ref-"))
+        try:
+            shutil.copytree(source(cache, task["repo"]), ref / "r", symlinks=True, ignore=shutil.ignore_patterns(".git"))
+            solve(task, ref / "r")
+            want, got = calls(ref / "r", spec), calls(ws, spec)
+        finally:
+            shutil.rmtree(ref, ignore_errors=True)
+        for f in sorted(want.keys() | got.keys()):
+            if want.get(f) != got.get(f):
+                return False, f"{f}: expected {want.get(f)}, found {got.get(f)}"
+    return check_fix(cache, task, ws)
 
 
 def check_fix(cache, task, ws):
@@ -175,7 +230,7 @@ def run_one(a, cache, binary, task, arm, rep, out):
     try:
         workspace(cache, task, ws)
         mcp = setup_arm(arm, ws, binary)
-        prompt = task["prompt"] + (FIX_FORMAT if task["type"] == "fix" else ANSWER_FORMAT)
+        prompt = task["prompt"] + FORMATS.get(task["type"], ANSWER_FORMAT)
         cmd = ["claude", "-p", prompt, "--model", a.model, "--output-format", "stream-json", "--verbose",
                "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
                "--permission-mode", a.permission_mode, "--no-session-persistence",
@@ -227,9 +282,9 @@ def run_one(a, cache, binary, task, arm, rep, out):
 
         if limit:
             score, log = 0.0, "limit reached"
-        elif task["type"] == "fix":
+        elif task["type"] in FORMATS:
             log = must(["git", "diff"], cwd=ws)
-            ok, test_log = check_fix(cache, task, ws)
+            ok, test_log = (check_fix if task["type"] == "fix" else check_refactor)(cache, task, ws)
             score, log = float(ok), log + "\n" + test_log[-1500:]
         else:
             score, log = score_answer(task, result.get("result")), result.get("result")
@@ -379,6 +434,16 @@ def validate_one(a, cache, t):
         if not ok or a.verbose:
             note += "\n" + "\n---\n".join(x[-1500:] for x in logs)
         return ok, note
+    if t["type"] == "refactor":
+        with tempfile.TemporaryDirectory(prefix="ab-") as d:
+            ws = pathlib.Path(d).resolve() / t["repo"]
+            workspace(cache, t, ws)
+            before, _ = check_refactor(cache, t, ws)
+            solve(t, ws)
+            files = len(must(["git", "diff", "--name-only"], cwd=ws).split())
+            after, log = check_refactor(cache, t, ws)
+        note = f"original passes: {before}, solution ({files} files) passes: {after}"
+        return (before, after) == (False, True), note + ("" if after else "\n" + log[-1500:])
     src = source(cache, t["repo"])
     missing = [x for x in t["answer"] + t.get("optional", [])
                if not re.search(r"\b" + re.escape(x.split(":")[1]) + r"\b", (src / x.split(":")[0]).read_text())]

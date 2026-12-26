@@ -208,6 +208,11 @@ func (w *walker) cFunction(n *sitter.Node, sc scope, outer *sitter.Node, prefix,
 		return
 	}
 	fsc := sc
+	if w.lang == LangC && sc.kind != "" {
+		// C has no member functions: unknown macros in a struct made the
+		// parser lose track of its end
+		fsc = scope{parentID: w.file.ID}
+	}
 	for _, q := range quals {
 		fsc = fsc.child(sc.parentID, q, model.KindClass)
 	}
@@ -281,7 +286,11 @@ func (w *walker) cFunction(n *sitter.Node, sc scope, outer *sitter.Node, prefix,
 // cRecord emits struct/class/union/enum. alias names an unnamed record
 // (typedef struct { ... } alias;).
 func (w *walker) cRecord(n *sitter.Node, sc scope, outer *sitter.Node, prefix, alias string) *model.Node {
-	name := stripTemplate(w.text(n.ChildByFieldName("name")))
+	last, quals := w.cName(n.ChildByFieldName("name")) // struct Outer::Inner {...}
+	name := stripTemplate(last)
+	for _, q := range quals {
+		sc = sc.child(sc.parentID, q, model.KindClass)
+	}
 	if name == "" {
 		name = alias
 	}

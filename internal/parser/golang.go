@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"regexp"
 	"strings"
 
 	sitter "github.com/smacker/go-tree-sitter"
@@ -57,12 +58,7 @@ func (w *walker) goImports(n *sitter.Node) {
 			w.file.Imports = append(w.file.Imports, imp)
 			name := w.text(x.ChildByFieldName("name"))
 			if name == "" || name == "_" || name == "." {
-				name = imp[strings.LastIndex(imp, "/")+1:]
-				// gopkg.in/yaml.v3 -> yaml, go-sdk/mcp -> mcp
-				if i := strings.Index(name, "."); i > 0 {
-					name = name[:i]
-				}
-				name = strings.TrimPrefix(name, "go-")
+				name = GoPackageName(imp)
 			}
 			w.pkgs[name] = true
 			return
@@ -72,6 +68,21 @@ func (w *walker) goImports(n *sitter.Node) {
 		}
 	}
 	visit(n)
+}
+
+var majorVersion = regexp.MustCompile(`^v\d+$`)
+
+// GoPackageName guesses the package name of an import path:
+// gopkg.in/yaml.v3 -> yaml, go-sdk/mcp -> mcp.
+func GoPackageName(imp string) string {
+	name := imp[strings.LastIndex(imp, "/")+1:]
+	if dir := strings.TrimSuffix(imp, "/"+name); dir != imp && majorVersion.MatchString(name) {
+		name = dir[strings.LastIndex(dir, "/")+1:] // example.org/yaml/v3 -> yaml
+	}
+	if i := strings.Index(name, "."); i > 0 {
+		name = name[:i]
+	}
+	return strings.TrimPrefix(name, "go-")
 }
 
 func (w *walker) goReceiverType(recv *sitter.Node) string {

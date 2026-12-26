@@ -76,8 +76,8 @@ func paramRange(n *model.Node, viaReceiver bool) (lo, hi int, ok bool) {
 		first = false
 		switch n.Lang {
 		case "python":
-			if isFirst && (p == "self" || p == "cls" || strings.HasPrefix(p, "self:") || strings.HasPrefix(p, "cls:")) && n.Kind == model.KindMethod && !has(n.Modifiers, "static") {
-				if !viaReceiver {
+			if isFirst && !strings.HasPrefix(p, "*") && n.Kind == model.KindMethod && !has(n.Modifiers, "static") {
+				if !viaReceiver && !has(n.Modifiers, "classmethod") {
 					lo++
 					hi++
 				}

@@ -32,6 +32,9 @@ type Engine struct {
 	emb embed.Embedder
 	mu  sync.Mutex
 	tc  *typeCache
+
+	rootOnce sync.Once
+	rootPkg  string // Go package name of the repository root
 }
 
 // New creates an engine.
@@ -132,6 +135,15 @@ func (e *Engine) resolve(target string) ([]*model.Node, error) {
 	}
 	if len(exact) > 0 {
 		ns = exact
+	}
+	if pkg, name, ok := strings.Cut(t, "."); ok && len(ns) == 0 {
+		// Go package: pkg.Func, pkg.Type.Method
+		all, _ := e.st.FindByName(name, false, 20)
+		for _, n := range all {
+			if n.Lang == "go" && n.QualName == name && e.goPackage(n) == pkg {
+				ns = append(ns, n)
+			}
+		}
 	}
 	return preferDefinitions(ns), nil
 }
@@ -483,7 +495,8 @@ func (e *Engine) search(q string, f store.Filter, limit int) []*model.Node {
 // ---- FindSymbol ----
 
 // FindSymbol looks up symbols by name.
-func (e *Engine) FindSymbol(name, kind string, fuzzy bool, limit int) string {
+func (e *Engine) FindSymbol(name string, fuzzy bool, o SearchOptions) string {
+	limit := o.Limit
 	if limit <= 0 {
 		limit = 20
 	}
@@ -496,7 +509,7 @@ func (e *Engine) FindSymbol(name, kind string, fuzzy bool, limit int) string {
 	}
 	var out []string
 	for _, n := range ns {
-		if kind != "" && string(n.Kind) != kind {
+		if len(o.Kinds) > 0 && !has(o.Kinds, string(n.Kind)) || !strings.HasPrefix(n.Path, o.Path) || o.Lang != "" && n.Lang != o.Lang {
 			continue
 		}
 		out = append(out, line(n, true))
