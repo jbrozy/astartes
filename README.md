@@ -7,7 +7,7 @@ Instead of grepping and reading whole files, the model asks questions that start
 - **Languages:** C, C++, Rust, Python (plus Go, so the project can index itself)
 - **Fully local:** tree-sitter parsing, pure-Go SQLite, in-process embeddings (feature hashing by default, or a local ONNX transformer model). No network access, unless you opt in to the [Ollama embedder](#ollama-gpu).
 - **Real-time:** a file watcher re-indexes only the files whose content changed (debounced, ~10–20 ms per update)
-- **Measured:** in an [A/B test with Claude Code](#ab-test-with-claude-code), finding all callers of a function cost **45% less** and took half the turns. Fixing small bugs and locating code cost the same as without ASTartes. Call resolution precision is **1.00** vs. 0.83 for name matching (see [Benchmark](#benchmark)).
+- **Measured:** in an [A/B test with Claude Code](#ab-test-with-claude-code), finding all callers of a function cost **45% less** and took half the turns. Renaming symbols or changing parameters cost **68% less** when bulk edits with `sed` or `perl` are not pre-approved. Fixing small bugs and locating code cost the same as without ASTartes. Call resolution precision is **1.00** vs. 0.83 for name matching (see [Benchmark](#benchmark)).
 
 ## Quick start
 
@@ -192,25 +192,28 @@ The token row compares against reading whole files, once per function. It is an 
 
 ### A/B test with Claude Code
 
-`bench/ab/run.py` lets Claude Code solve the same 20 tasks with and without ASTartes (server and skill) on pinned versions of gin (Go), click (Python), ripgrep (Rust), libuv (C) and leveldb (C++). Per repo there is one task each to find all callers, locate code from a description, and fix an injected bug. A second set of caller tasks (`heldout`) was written after tuning, to check that improvements carry over. Answers are checked against ground truth found without ASTartes, fixes with tests.
+`bench/ab/run.py` lets Claude Code solve the same 25 tasks with and without ASTartes (server and skill) on pinned versions of gin (Go), click (Python), ripgrep (Rust), libuv (C) and leveldb (C++). Per repo there is one task each to find all callers, locate code from a description, fix an injected bug, and do a refactoring (three renames, one parameter swap, one added parameter). A second set of caller tasks (`heldout`) was written after tuning, to check that improvements carry over. Answers are checked against ground truth found without ASTartes, fixes with tests, refactorings against a reference solution plus a build or tests.
 
 ```sh
 python3 bench/ab/run.py validate                       # free: checks the tasks themselves
 python3 bench/ab/run.py run --tasks gin --reps 1       # small trial
-python3 bench/ab/run.py run --model sonnet --reps 3    # full test, 120 runs, stops at --max-usd (25)
+python3 bench/ab/run.py run --model sonnet --reps 3    # full test, 150 runs, stops at --max-usd (25)
 python3 bench/ab/run.py report --out bench/ab/results/<run>
 ```
 
-Result with Sonnet 5.6 (2026-12-26, 3 repetitions, 120 runs; all solved in both arms):
+Results with Sonnet 5.6 (2026-12-26, 3 repetitions; all scored runs solved in both arms). The refactorings were a separate experiment on the same day, with 14 of 15 pairs scored; the other rows come from one experiment with 120 runs:
 
 | Tasks | Cost | 95% CI | Turns |
 |---|---|---|---|
 | find callers (10, of which 5 held out) | **−45%** | −54% … −35% | −50% |
 | only the 5 held-out ones | −48% | −59% … −34% | −51% |
+| refactor (5) | **−68%** | −76% … −56% | −86% |
 | fix a bug (5) | ±0% | −10% … +8% | −4% |
 | locate code (5) | ±0% | −12% … +10% | ±0% |
 
-Claude used ASTartes for the caller tasks and plain grep/Read for the others. The total therefore depends on the mix of tasks. The tasks are small; long sessions and other models are not measured.
+**The refactoring gain depends on permissions.** Runs use `acceptEdits`, where `sed -i` and `perl -pi` need an approval that nobody gives, while the ASTartes tools are allowed. In every baseline run Claude tried such a bulk edit, was denied, and then edited the places one by one (23 turns on average instead of 3). Where these commands are allowed, expect a smaller gain; that is not measured. There are no held-out refactoring tasks either.
+
+Claude used ASTartes for the caller and refactoring tasks and plain grep/Read for the others. The total therefore depends on the mix of tasks. The tasks are small; long sessions and other models are not measured.
 
 It needs `claude`, Go, Rust, CMake and a C/C++ compiler. Runs use your Claude account. User settings, plugins and other MCP servers are switched off in both arms. Add `mcp` to `--arms` to measure the server without the skill. Interrupted runs continue with `--out`. The report gives cost, tokens, turns and solve rate with a confidence interval over tasks.
 
