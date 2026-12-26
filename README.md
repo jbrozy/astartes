@@ -5,7 +5,7 @@ An MCP server that lets language models understand and change a codebase with as
 Instead of grepping and reading whole files, the model asks questions that start broad and get more specific: repo → directory → file → type → function. It can also request a complete working context for one target in a single call, with a token budget. Everything that can be decided statically is computed by the server: call graphs with type-aware resolution, references, dead code, change impact, argument-count mismatches, broken references after edits, cycles and patterns. The model spends no tokens on any of it.
 
 - **Languages:** C, C++, Rust, Python (plus Go, so the project can index itself)
-- **Fully local:** tree-sitter parsing, pure-Go SQLite, in-process embeddings (feature hashing by default, or a local ONNX transformer model). No network access.
+- **Fully local:** tree-sitter parsing, pure-Go SQLite, in-process embeddings (feature hashing by default, or a local ONNX transformer model). No network access, unless you opt in to the [Ollama embedder](#ollama-gpu).
 - **Real-time:** a file watcher re-indexes only the files whose content changed (debounced, ~10–20 ms per update)
 - **Measured:** on this repository, one `context` call costs **14.6× fewer tokens** than reading the files involved. Call resolution precision is **1.00** vs. 0.83 for name matching (see [Benchmark](#benchmark)).
 
@@ -107,6 +107,31 @@ Tokenizers other than WordPiece (BPE/SentencePiece, used by e.g. Jina code model
 
 With bge-small, indexing this repo (465 nodes) takes ~13 s once; after that, only changed files are re-embedded. In a paraphrase test (queries sharing no words with the code), bge found the right function first for questions where hashing did not, for example "how do we stop sending the same answer twice" → `Session.Dedupe`.
 
+### Ollama (GPU)
+
+[Ollama](https://ollama.com) can compute the embeddings instead. It uses the GPU automatically when it supports it (Metal on Apple Silicon, CUDA, ROCm, Vulkan), needs no onnxruntime, and is not limited to WordPiece tokenizers.
+
+```sh
+ollama pull nomic-embed-text
+```
+
+```json
+{
+  "embedder": {
+    "type": "ollama",
+    "model": "nomic-embed-text",
+    "query_prefix": "search_query: ",
+    "doc_prefix": "search_document: "
+  }
+}
+```
+
+- **Prefixes** depend on the model; the ones above are for `nomic-embed-text`. Leave them out for `all-minilm`.
+- **Server:** set `url` to use another address. The default is `$OLLAMA_HOST`, then `http://127.0.0.1:11434`. With a remote server, symbol names, signatures, docs and summaries are sent to that machine.
+- **GPU check:** `astartes index` and `serve` log where the model runs, e.g. `embedder: nomic-embed-text on 100% GPU`. `ollama ps` shows the same.
+- **Outages:** Ollama must be running when ASTartes starts. If it fails later, indexing and text search keep working, and the missing embeddings are added by the next full sync (`index_status` can force one).
+- `max_seq_len`, `pooling`, `tokenizer`, `runtime` and `dim` are not used; the model defines them.
+
 ## How it works
 
 ```
@@ -117,7 +142,7 @@ internal/patterns   heuristic pattern/idiom detection per file
 internal/indexer    incremental sync (mtime/size → sha256), parallel parsing,
                     summaries, dir/repo tree, gitignore, symbol-level change
                     log, fsnotify watcher
-internal/embed      hashing embedder, ONNX embedder + WordPiece tokenizer
+internal/embed      hashing, ONNX (+ WordPiece tokenizer) and Ollama embedders
 internal/store      SQLite (nodes, calls, callsites, bases, imports, refs,
                     patterns, FTS5) + in-memory vector index
 internal/query      lookups, type evaluation, analyses, context packing,

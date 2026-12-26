@@ -2,7 +2,15 @@
   // Copy to astartes.json in the repository root. Every field is optional.
 
   // Embeddings for semantic search. "hashing" needs no files (default);
-  // "onnx" runs a local transformer model through onnxruntime.
+  // "onnx" runs a local transformer model through onnxruntime;
+  // "ollama" uses an Ollama server, on the GPU when available:
+  //   "embedder": {
+  //     "type": "ollama",
+  //     "model": "nomic-embed-text",
+  //     "url": "http://127.0.0.1:11434",   // optional; default $OLLAMA_HOST, then this
+  //     "query_prefix": "search_query: ",
+  //     "doc_prefix": "search_document: "
+  //   },
   "embedder": {
     "type": "onnx",
     "model": "models/bge-small-en-v1.5/model.onnx",

@@ -1,0 +1,24 @@
+[
+  {"name": "hashing-128", "embedder": {"type": "hashing", "dim": 128}},
+  {"name": "hashing-384 (default)", "embedder": {"type": "hashing", "dim": 384}},
+  {"name": "hashing-1024", "embedder": {"type": "hashing", "dim": 1024}},
+
+  {"name": "onnx all-MiniLM-L6-v2", "embedder": {"type": "onnx", "pooling": "mean", "max_seq_len": 256,
+    "model": "$ASTARTES_MODELS/minilm/model.onnx", "tokenizer": "$ASTARTES_MODELS/minilm/tokenizer.json"}},
+  {"name": "onnx bge-small-en-v1.5", "embedder": {"type": "onnx", "pooling": "cls", "max_seq_len": 256,
+    "model": "$ASTARTES_MODELS/bge/model.onnx", "tokenizer": "$ASTARTES_MODELS/bge/tokenizer.json",
+    "query_prefix": "Represent this sentence for searching relevant passages: "}},
+  {"name": "onnx e5-small-v2", "embedder": {"type": "onnx", "pooling": "mean", "max_seq_len": 256,
+    "model": "$ASTARTES_MODELS/e5/model.onnx", "tokenizer": "$ASTARTES_MODELS/e5/tokenizer.json",
+    "query_prefix": "query: ", "doc_prefix": "passage: "}},
+
+  {"name": "ollama all-minilm:l6-v2", "embedder": {"type": "ollama", "model": "all-minilm:l6-v2"}},
+  {"name": "ollama all-minilm:l12-v2", "embedder": {"type": "ollama", "model": "all-minilm:l12-v2"}},
+  {"name": "ollama bge-small-en-v1.5", "embedder": {"type": "ollama", "model": "qllama/bge-small-en-v1.5",
+    "query_prefix": "Represent this sentence for searching relevant passages: "}},
+  {"name": "ollama nomic-embed-text", "embedder": {"type": "ollama", "model": "nomic-embed-text",
+    "query_prefix": "search_query: ", "doc_prefix": "search_document: "}},
+  {"name": "ollama granite-embedding:278m", "embedder": {"type": "ollama", "model": "granite-embedding:278m"}},
+  {"name": "ollama multilingual-e5-base", "embedder": {"type": "ollama", "model": "yxchia/multilingual-e5-base",
+    "query_prefix": "query: ", "doc_prefix": "passage: "}}
+]

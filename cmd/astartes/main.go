@@ -94,6 +94,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("embedder: %v", err)
 	}
+	if d, ok := emb.(interface{ Device() string }); ok && (cmd == "serve" || cmd == "index") {
+		logger.Printf("embedder: %s on %s", cfg.Embedder.Model, d.Device())
+	}
 	ix, err := indexer.New(indexer.Options{Root: *root, DBPath: *db, Logger: logger, Embedder: emb,
 		MaxFileSize: cfg.MaxFileSize, Ignore: cfg.Ignore, Languages: cfg.Languages})
 	if err != nil {

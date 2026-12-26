@@ -321,6 +321,12 @@ type BatchEmbedder interface {
 	EmbedBatch(texts []string) [][]float32
 }
 
+// FallibleEmbedder is implemented by embedders that depend on a service and
+// can fail at any time.
+type FallibleEmbedder interface {
+	TryEmbedBatch(texts []string) ([][]float32, error)
+}
+
 // EmbedQuery embeds a search query with e.
 func EmbedQuery(e Embedder, q string) []float32 {
 	if qe, ok := e.(QueryEmbedder); ok {
@@ -330,13 +336,16 @@ func EmbedQuery(e Embedder, q string) []float32 {
 }
 
 // EmbedAll embeds documents with e, batching when supported.
-func EmbedAll(e Embedder, texts []string) [][]float32 {
+func EmbedAll(e Embedder, texts []string) ([][]float32, error) {
+	if fe, ok := e.(FallibleEmbedder); ok {
+		return fe.TryEmbedBatch(texts)
+	}
 	if be, ok := e.(BatchEmbedder); ok {
-		return be.EmbedBatch(texts)
+		return be.EmbedBatch(texts), nil
 	}
 	out := make([][]float32, len(texts))
 	for i, t := range texts {
 		out[i] = e.Embed(t)
 	}
-	return out
+	return out, nil
 }

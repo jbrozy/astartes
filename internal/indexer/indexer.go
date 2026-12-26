@@ -69,13 +69,18 @@ func (ix *Indexer) Generation() uint64 { return ix.gen.Load() }
 // Report describes one sync run.
 type Report struct {
 	Scanned, Parsed, Unchanged, Deleted, Failed int
+	Unembedded                                  int // parsed, but the embedder failed; retried by the next Sync
 	Duration                                    time.Duration
 }
 
 // String renders the report as one log line.
 func (r Report) String() string {
-	return fmt.Sprintf("scanned %d files: %d parsed, %d unchanged, %d deleted, %d failed in %s",
+	s := fmt.Sprintf("scanned %d files: %d parsed, %d unchanged, %d deleted, %d failed in %s",
 		r.Scanned, r.Parsed, r.Unchanged, r.Deleted, r.Failed, r.Duration.Round(time.Millisecond))
+	if r.Unembedded > 0 {
+		s += fmt.Sprintf(" (%d without embeddings, retried on the next sync)", r.Unembedded)
+	}
+	return s
 }
 
 // New opens the index for root.
@@ -415,6 +420,9 @@ func (ix *Indexer) process(ctx context.Context, cands []candidate, stored map[st
 			continue
 		}
 		rep.Parsed++
+		if up.State.Hash == "" {
+			rep.Unembedded++
+		}
 		batch = append(batch, *up)
 		if len(batch) >= 100 {
 			if err := flush(); err != nil && firstErr == nil {
@@ -460,7 +468,14 @@ func (ix *Indexer) build(ctx context.Context, p *parser.Parser, c candidate, src
 		texts[i] = n.EmbeddingText() + " " + n.Name + " " + n.Name // name boost
 		up.Terms[n.ID] = strings.Join(embed.Tokenize(texts[i]), " ")
 	}
-	for i, v := range embed.EmbedAll(ix.emb, texts) {
+	vecs, err := embed.EmbedAll(ix.emb, texts)
+	if err != nil {
+		// keep structure and text search current, and store a state that
+		// never matches the file so the next sync embeds it again
+		ix.log.Printf("embed %s: %v", c.rel, err)
+		up.State = store.FileState{}
+	}
+	for i, v := range vecs {
 		up.Vectors[nodes[i].ID] = v
 	}
 	return up, nil
@@ -495,11 +510,16 @@ func (ix *Indexer) rebuildTree() error {
 		texts[i] = n.EmbeddingText()
 		terms[n.ID] = strings.Join(embed.Tokenize(texts[i]), " ")
 	}
-	for i, v := range embed.EmbedAll(ix.emb, texts) {
+	embedded, embErr := embed.EmbedAll(ix.emb, texts)
+	for i, v := range embedded {
 		vecs[nodes[i].ID] = v
 	}
 	if err := ix.st.ReplaceTree(nodes, vecs, terms); err != nil {
 		return err
+	}
+	if embErr != nil {
+		ix.log.Printf("embed directory tree: %v", embErr)
+		return ix.st.SetMeta("tree", "") // rebuilt by the next sync
 	}
 	return ix.st.SetMeta("tree", time.Now().Format(time.RFC3339))
 }

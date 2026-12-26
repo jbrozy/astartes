@@ -3,13 +3,14 @@
 //
 //	{
 //	  "embedder": {
-//	    "type": "hashing",            // "hashing" (default, no files) or "onnx"
+//	    "type": "hashing",            // "hashing" (default, no files), "onnx" or "ollama"
 //	    "dim": 384,                   // hashing: vector size
-//	    "model": "models/minilm/model.onnx",       // onnx: model file
+//	    "model": "models/minilm/model.onnx",       // onnx: model file; ollama: model name
 //	    "tokenizer": "models/minilm/tokenizer.json", // onnx: tokenizer.json or vocab.txt (WordPiece)
 //	    "runtime": "/opt/homebrew/lib/libonnxruntime.dylib", // onnx: shared library (or $ONNXRUNTIME_LIB)
-//	    "max_seq_len": 256,
-//	    "pooling": "cls",                           // "cls" for BGE, "mean" for MiniLM/E5/GTE
+//	    "url": "http://127.0.0.1:11434",            // ollama: server (default $OLLAMA_HOST, then this)
+//	    "max_seq_len": 256,                         // onnx
+//	    "pooling": "cls",                           // onnx: "cls" for BGE, "mean" for MiniLM/E5/GTE
 //	    "query_prefix": "", "doc_prefix": ""        // e.g. "query: " / "passage: " for E5 models
 //	  },
 //	  "ignore": ["generated/", "*.pb.cc"],  // extra .gitignore-style patterns
@@ -39,6 +40,7 @@ type Embedder struct {
 	Model       string `json:"model"`
 	Tokenizer   string `json:"tokenizer"`
 	Runtime     string `json:"runtime"`
+	URL         string `json:"url"` // ollama: server address
 	MaxSeqLen   int    `json:"max_seq_len"`
 	Pooling     string `json:"pooling"` // onnx: "cls" (BGE) or "mean" (MiniLM, E5, GTE)
 	QueryPrefix string `json:"query_prefix"`
@@ -97,7 +99,11 @@ func Load(root string) (Config, error) {
 	if c.DefaultMaxTokens <= 0 {
 		c.DefaultMaxTokens = d.DefaultMaxTokens
 	}
-	for _, p := range []*string{&c.Embedder.Model, &c.Embedder.Tokenizer, &c.Embedder.Runtime} {
+	paths := []*string{&c.Embedder.Tokenizer, &c.Embedder.Runtime}
+	if c.Embedder.Type != "ollama" { // there, model is a name
+		paths = append(paths, &c.Embedder.Model)
+	}
+	for _, p := range paths {
 		if *p != "" && !filepath.IsAbs(*p) {
 			*p = filepath.Join(root, *p)
 		}
@@ -106,9 +112,9 @@ func Load(root string) (Config, error) {
 		c.Embedder.Runtime = os.Getenv("ONNXRUNTIME_LIB")
 	}
 	switch c.Embedder.Type {
-	case "hashing", "onnx":
+	case "hashing", "onnx", "ollama":
 	default:
-		return c, fmt.Errorf("%s: unknown embedder type %q (want hashing or onnx)", FileName, c.Embedder.Type)
+		return c, fmt.Errorf("%s: unknown embedder type %q (want hashing, onnx or ollama)", FileName, c.Embedder.Type)
 	}
 	return c, nil
 }
