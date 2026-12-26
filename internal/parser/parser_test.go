@@ -114,3 +114,38 @@ func TestCallInference(t *testing.T) {
 		t.Errorf("python main calls: %s", got)
 	}
 }
+
+func TestGoClosureInference(t *testing.T) {
+	src := `package p
+
+import "io/fs"
+
+type T struct{}
+
+func (T) Name() string { return "" }
+
+func f(d T) {
+	walk(func(d fs.DirEntry) { d.Name() })
+	func() { d.Name() }()
+	func() {
+		x := T{}
+		func(y T) { x.Name(); y.Name() }(x)
+	}()
+}
+`
+	p := New()
+	defer p.Close()
+	r, err := p.Parse(context.Background(), LangGo, "p/p.go", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range r.Sites {
+		if strings.HasSuffix(s.Call, "Name") {
+			got = append(got, s.Call)
+		}
+	}
+	if g := strings.Join(got, " "); g != "fs.DirEntry.Name T.Name T.Name T.Name" {
+		t.Errorf("closure calls: %s", g)
+	}
+}

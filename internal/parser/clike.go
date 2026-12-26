@@ -327,7 +327,7 @@ func (w *walker) cRecord(n *sitter.Node, sc scope, outer *sitter.Node, prefix, a
 		node.Signature += " { " + m + " }"
 	}
 	if len(node.Signature) > 500 {
-		node.Signature = node.Signature[:500] + "…"
+		node.Signature = model.Truncate(node.Signature, 500)
 	}
 	if body != nil && kind != model.KindEnum {
 		// C structs are plain data; treat them as types that hold methods
@@ -403,7 +403,7 @@ func (w *walker) cTypedef(n *sitter.Node, sc scope, outer *sitter.Node) {
 	node := w.emit(sc, model.KindTypedef, names[0], outer)
 	sig := collapse(strings.TrimSuffix(w.text(n), ";"))
 	if len(sig) > 300 {
-		sig = sig[:300] + "…"
+		sig = model.Truncate(sig, 300)
 	}
 	node.Signature = sig
 	node.Doc = w.leadingComments(outer)

@@ -37,7 +37,7 @@ const (
 
 // Version changes whenever extraction output changes; a different stored
 // version triggers a full re-index.
-const Version = "12"
+const Version = "14"
 
 // maxBody caps the raw text kept per node for pattern detection.
 const maxBody = 32 * 1024
@@ -177,7 +177,7 @@ func (w *walker) collectRefs(root *sitter.Node) (map[string]*Ref, []Todo) {
 				}
 				rest = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), "*/"))
 				if len(rest) > 200 {
-					rest = rest[:200] + "…"
+					rest = model.Truncate(rest, 200)
 				}
 				todos = append(todos, Todo{Line: line, Text: rest})
 			}
@@ -194,18 +194,23 @@ func (w *walker) collectRefs(root *sitter.Node) (map[string]*Ref, []Todo) {
 	return refs, todos
 }
 
-// bodyHash hashes a body with whitespace collapsed (duplicate detection).
+// bodyHash hashes a body with whitespace collapsed, for change and duplicate
+// detection. Trivial bodies get a TrivialHash prefix.
 func (w *walker) bodyHash(body *sitter.Node) string {
 	if body == nil {
 		return ""
 	}
 	t := collapse(w.text(body))
-	if len(t) < 60 {
-		return "" // trivial bodies are not interesting duplicates
-	}
 	sum := sha256.Sum256([]byte(t))
-	return hex.EncodeToString(sum[:8])
+	h := hex.EncodeToString(sum[:8])
+	if len(t) < 60 {
+		return TrivialHash + h
+	}
+	return h
 }
+
+// TrivialHash marks the hash of a body too short to be an interesting duplicate.
+const TrivialHash = "~"
 
 // Parser wraps a tree-sitter parser. It is not safe for concurrent use;
 // create one per goroutine.
@@ -404,7 +409,7 @@ func (w *walker) signature(n, body *sitter.Node) string {
 	s = collapse(s)
 	s = strings.TrimRight(s, " {:;=")
 	if len(s) > 400 {
-		s = s[:400] + "…"
+		s = model.Truncate(s, 400)
 	}
 	return s
 }
@@ -546,7 +551,7 @@ func cleanComment(s string) string {
 	}
 	out := strings.Join(lines, "\n")
 	if len(out) > 1200 {
-		out = out[:1200] + "…"
+		out = model.Truncate(out, 1200)
 	}
 	return out
 }

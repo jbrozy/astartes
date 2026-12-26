@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/astartes/astartes/internal/model"
 	"github.com/astartes/astartes/internal/store"
@@ -142,7 +143,7 @@ func (e *Engine) arityIssues(sites []store.Site) []string {
 			continue
 		}
 		from := srcs[s.Src]
-		if from == nil {
+		if from == nil || callsParam(from, s) {
 			continue
 		}
 		call := s.Callee
@@ -213,6 +214,23 @@ func (e *Engine) arityIssues(sites []store.Site) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// callsParam reports whether a plain call invokes a callback parameter of the
+// enclosing function rather than a repo symbol of the same name.
+func callsParam(from *model.Node, s store.Site) bool {
+	if s.Recv || s.Qual != "" || s.Callee == from.Name {
+		return false
+	}
+	_, params, _ := strings.Cut(from.Signature, "(")
+	for _, id := range strings.FieldsFunc(params, func(r rune) bool {
+		return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		if id == s.Callee {
+			return true
+		}
+	}
+	return false
 }
 
 func dedupeStrings(l []string) []string {

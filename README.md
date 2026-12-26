@@ -45,11 +45,13 @@ Typical workflows:
 | `type_hierarchy` | Bases and traits (up), derived types and implementors (down) |
 | `dependencies` | Imports of a file or dir (in-repo vs external), and who imports it |
 | `patterns` | Design patterns and idioms (singleton, factory, builder, observer, visitor, interface, RAII, error-result, concurrency, unsafe, …) |
-| `references` | Every occurrence of an identifier in code, with file, line and enclosing symbol |
+| `references` | Every occurrence of an identifier in code, with line, enclosing symbol and the code line |
 | `impact` | Callers by level, affected files, tests reaching the symbol, overriders, importing files |
 | `verify` | After edits: call sites with a wrong argument count, removed symbols that are still referenced, new import cycles, C/C++ decl/def mismatches, signature changes with caller counts, new unreferenced symbols. Covers changes since the last `verify`, or since a git ref (`since: "HEAD"`) |
 | `analyze` | Repo-wide static checks (below) |
 | `index_status` | Stats; force a re-sync |
+
+Claude Code loads `context` and `references` at session start and the other tools on demand (`anthropic/alwaysLoad`).
 
 Every tool accepts `max_tokens` (answer cap, default 6000) and `fresh`. An answer identical to one already sent in this session is replaced by a one-line note unless `fresh=true`.
 
@@ -172,6 +174,21 @@ Receiver calls are recorded with the inferred type, or with a deferred expressio
 | Tokens to understand 27 functions of this repo | **19.9k** | reading the files: 291.8k (**14.6×**) |
 
 `verify` and `arity` were also tested with injected bugs (missing arguments, extra arguments, removed but still-called functions, header/definition drift in C, Python and Rust). All were found, with no false positives on the clean samples, this repo and tree-sitter's C sources.
+
+The token row compares against reading whole files, once per function. It is an upper bound, not what an agent saves in practice; the A/B test below measures that.
+
+### A/B test with Claude Code
+
+`bench/ab/run.py` lets Claude Code solve the same 20 tasks with and without ASTartes (server and skill) on pinned versions of gin (Go), click (Python), ripgrep (Rust), libuv (C) and leveldb (C++). Per repo there is one task each to find all callers, locate code from a description, and fix an injected bug. A second set of caller tasks (`heldout`) was written after tuning, to check that improvements carry over. Answers are checked against ground truth found without ASTartes, fixes with tests.
+
+```sh
+python3 bench/ab/run.py validate                       # free: checks the tasks themselves
+python3 bench/ab/run.py run --tasks gin --reps 1       # small trial
+python3 bench/ab/run.py run --model sonnet --reps 3    # full test, 120 runs, stops at --max-usd (25)
+python3 bench/ab/run.py report --out bench/ab/results/<run>
+```
+
+It needs `claude`, Go, Rust, CMake and a C/C++ compiler. Runs use your Claude account. User settings, plugins and other MCP servers are switched off in both arms. Add `mcp` to `--arms` to measure the server without the skill. Interrupted runs continue with `--out`. The report gives cost, tokens, turns and solve rate with a confidence interval over tasks.
 
 ## Limitations
 

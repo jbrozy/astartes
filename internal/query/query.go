@@ -76,7 +76,7 @@ func trim(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	return model.Truncate(s, n-1)
 }
 
 // ---- target resolution ----

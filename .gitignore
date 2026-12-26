@@ -1,2 +1,4 @@
 /bin/
 .astartes/
+bench/ab/results/
+__pycache__/

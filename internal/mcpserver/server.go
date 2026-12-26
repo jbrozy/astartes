@@ -16,11 +16,18 @@ import (
 	"github.com/astartes/astartes/internal/query"
 )
 
-const instructions = `ASTartes indexes this codebase (AST tree + local embeddings) and answers static questions without reading files.
-Workflow: context(target or task) for one-shot working context, or overview → explore → search/find_symbol → describe → read_source.
-After editing code call verify: it reports broken call sites, dangling references and new cycles statically.
-Targets accept ids as printed (path#Qual.name, file:path, dir:path), plain paths, path:line or symbol names.
-All tools accept max_tokens (answer cap, default 6000) and fresh=true (resend an answer that is identical to an earlier one; repeats are elided).`
+const instructions = `Index of this codebase (AST tree + local embeddings). It saves steps where text search needs several:
+- Who calls or uses X: references(name) lists every site with its enclosing function and code line. That is the whole answer; no grep and no opening the files.
+- How X works: context(symbol) gives body, callees and call sites in one call.
+- After changing a signature, or removing or renaming a symbol: verify finds broken call sites and dangling references.
+Text search is as good for string literals. Open code you are about to edit with Read, since Edit requires it.
+More: overview, explore (structure), search (by meaning), find_symbol, describe, read_source, call_graph, impact, analyze (dead code, cycles, ...).
+Targets: ids as printed (path#Qual.name, file:path, dir:path), plain paths, path:line or symbol names.
+All tools: max_tokens caps the answer (default 6000); identical repeat answers are elided, fresh=true resends them.`
+
+// upfront lists the tools Claude Code loads at session start instead of on
+// demand. Each costs context in every session, so only the most useful are here.
+var upfront = map[string]bool{"context": true, "references": true}
 
 // Version of the server.
 const Version = "0.2.0"
@@ -41,7 +48,11 @@ type server struct {
 
 // tool registers a read-only tool whose handler renders text.
 func tool[In any](sv *server, name, desc string, common func(In) Common, run func(context.Context, In) string) {
-	mcp.AddTool(sv.s, &mcp.Tool{Name: name, Description: desc, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+	t := &mcp.Tool{Name: name, Description: desc, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}
+	if upfront[name] {
+		t.Meta = mcp.Meta{"anthropic/alwaysLoad": true}
+	}
+	mcp.AddTool(sv.s, t,
 		func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 			c, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			sv.ix.WaitReady(c)
@@ -76,11 +87,11 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 	}
 
 	type contextIn struct {
-		Target string `json:"target" jsonschema:"symbol/file/dir, or a task description"`
-		Budget int    `json:"budget,omitempty" jsonschema:"token budget, default 1500"`
+		Target string `json:"target" jsonschema:"symbol/file/dir or task description"`
+		Budget int    `json:"budget,omitempty" jsonschema:"default 1500"`
 		Common
 	}
-	tool(sv, "context", "One call for working context within a token budget: signature, doc, body, parent type, resolved callees, call sites with their lines, types in the signature, small helper bodies. Skips bodies already sent this session.",
+	tool(sv, "context", "Working context in one call, within a token budget: signature, doc, body, parent type, resolved callees, call sites with their lines, types in the signature, small helper bodies. Skips bodies already sent this session.",
 		func(i contextIn) Common { return i.Common },
 		func(ctx context.Context, in contextIn) string { return eng.Context(sv.sess, in.Target, in.Budget) })
 
@@ -90,18 +101,18 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 		func(ctx context.Context, in overviewIn) string { return eng.Overview() })
 
 	type exploreIn struct {
-		Target string `json:"target,omitempty" jsonschema:"node id, path or symbol; empty = repo root"`
-		Depth  int    `json:"depth,omitempty" jsonschema:"levels to expand (default 1 for dirs, 3 for files/types)"`
+		Target string `json:"target,omitempty" jsonschema:"id, path or symbol; empty = repo root"`
+		Depth  int    `json:"depth,omitempty" jsonschema:"levels; default 1 for dirs, 3 for files/types"`
 		Common
 	}
-	tool(sv, "explore", "Drill down the tree: a dir lists subdirs/files with summaries; a file gives its outline (imports, nested symbols with signatures and lines); a type lists members.",
+	tool(sv, "explore", "Drill down: dir → subdirs/files with summaries; file → outline (imports, nested symbols with signatures and lines); type → members.",
 		func(i exploreIn) Common { return i.Common },
 		func(ctx context.Context, in exploreIn) string { return eng.Explore(in.Target, in.Depth) })
 
 	type searchIn struct {
 		Query string   `json:"query" jsonschema:"natural language or identifiers"`
-		Kinds []string `json:"kinds,omitempty" jsonschema:"filter: function method class struct trait enum macro file dir ..."`
-		Path  string   `json:"path,omitempty" jsonschema:"path prefix filter"`
+		Kinds []string `json:"kinds,omitempty" jsonschema:"function method class struct trait enum macro file dir ..."`
+		Path  string   `json:"path,omitempty" jsonschema:"prefix"`
 		Lang  string   `json:"lang,omitempty" jsonschema:"c cpp rust python go"`
 		Limit int      `json:"limit,omitempty" jsonschema:"default 10"`
 		Common
@@ -113,13 +124,13 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 		})
 
 	type findIn struct {
-		Name  string `json:"name" jsonschema:"symbol name or qualified name"`
+		Name  string `json:"name" jsonschema:"plain or qualified"`
 		Kind  string `json:"kind,omitempty"`
 		Fuzzy bool   `json:"fuzzy,omitempty" jsonschema:"substring match"`
 		Limit int    `json:"limit,omitempty"`
 		Common
 	}
-	tool(sv, "find_symbol", "Find definitions/declarations by exact or fuzzy name.",
+	tool(sv, "find_symbol", "Find definitions/declarations by name.",
 		func(i findIn) Common { return i.Common },
 		func(ctx context.Context, in findIn) string {
 			return eng.FindSymbol(in.Name, in.Kind, in.Fuzzy, in.Limit)
@@ -127,21 +138,21 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 
 	type describeIn struct {
 		Target string `json:"target"`
-		Source bool   `json:"source,omitempty" jsonschema:"also include the source code"`
+		Source bool   `json:"source,omitempty" jsonschema:"include source code"`
 		Common
 	}
-	tool(sv, "describe", "Everything about one symbol: signature, doc, modifiers, patterns, parent, resolved callees, callers, overrides, bases/members/impls for types.",
+	tool(sv, "describe", "One symbol: signature, doc, modifiers, patterns, parent, resolved callees, callers, overrides; for types bases/members/impls.",
 		func(i describeIn) Common { return i.Common },
 		func(ctx context.Context, in describeIn) string { return eng.Describe(in.Target, in.Source) })
 
 	type sourceIn struct {
-		Target   string `json:"target" jsonschema:"symbol/file target, or a file path when start is set"`
+		Target   string `json:"target" jsonschema:"symbol/file; file path when start is set"`
 		Start    int    `json:"start,omitempty"`
 		End      int    `json:"end,omitempty"`
 		MaxLines int    `json:"max_lines,omitempty" jsonschema:"default 200"`
 		Common
 	}
-	tool(sv, "read_source", "Numbered source of a symbol (exact line range) or of a file range. Use only when the body matters.",
+	tool(sv, "read_source", "Numbered source of a symbol or file range. Use only when the body matters.",
 		func(i sourceIn) Common { return i.Common },
 		func(ctx context.Context, in sourceIn) string {
 			return eng.Source(in.Target, in.Start, in.End, in.MaxLines)
@@ -149,11 +160,11 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 
 	type graphIn struct {
 		Target    string `json:"target"`
-		Direction string `json:"direction,omitempty" jsonschema:"callees | callers | both (default both)"`
+		Direction string `json:"direction,omitempty" jsonschema:"callees | callers | both (default)"`
 		Depth     int    `json:"depth,omitempty" jsonschema:"default 2, max 5"`
 		Common
 	}
-	tool(sv, "call_graph", "Transitive callees and/or callers of a function as an indented tree.",
+	tool(sv, "call_graph", "Transitive callees/callers of a function as a tree.",
 		func(i graphIn) Common { return i.Common },
 		func(ctx context.Context, in graphIn) string { return eng.CallGraph(in.Target, in.Direction, in.Depth) })
 
@@ -162,45 +173,45 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 		Depth  int    `json:"depth,omitempty"`
 		Common
 	}
-	tool(sv, "type_hierarchy", "Base classes/traits (up) and derived types/implementors (down) of a type.",
+	tool(sv, "type_hierarchy", "Bases/traits (up) and derived types/implementors (down) of a type.",
 		func(i hierIn) Common { return i.Common },
 		func(ctx context.Context, in hierIn) string { return eng.TypeHierarchy(in.Target, in.Depth) })
 
 	type depIn struct {
-		Target string `json:"target" jsonschema:"file or directory"`
+		Target string `json:"target"`
 		Common
 	}
-	tool(sv, "dependencies", "Imports of a file/dir (resolved to repo files vs external) and the files that import it.",
+	tool(sv, "dependencies", "Imports of a file/dir (repo files vs external) and the files importing it.",
 		func(i depIn) Common { return i.Common },
 		func(ctx context.Context, in depIn) string { return eng.Dependencies(in.Target) })
 
 	type patIn struct {
 		Pattern string `json:"pattern,omitempty" jsonschema:"e.g. singleton factory builder observer visitor interface raii error-result concurrency test; empty = list all"`
-		Path    string `json:"path,omitempty" jsonschema:"path prefix"`
+		Path    string `json:"path,omitempty" jsonschema:"prefix"`
 		Limit   int    `json:"limit,omitempty"`
 		Common
 	}
-	tool(sv, "patterns", "Detected design patterns and idioms with counts/examples, or all occurrences of one pattern.",
+	tool(sv, "patterns", "Detected design patterns/idioms with counts/examples, or all occurrences of one.",
 		func(i patIn) Common { return i.Common },
 		func(ctx context.Context, in patIn) string { return eng.Patterns(in.Pattern, in.Path, in.Limit) })
 
 	type analyzeIn struct {
-		Check string `json:"check,omitempty" jsonschema:"summary | unused | hotspots | cycles | duplicates | arity | decl-mismatch | undocumented | untested | todos"`
-		Path  string `json:"path,omitempty" jsonschema:"path prefix"`
+		Check string `json:"check,omitempty"`
+		Path  string `json:"path,omitempty" jsonschema:"prefix"`
 		Limit int    `json:"limit,omitempty" jsonschema:"default 40"`
 		Common
 	}
-	tool(sv, "analyze", "Static checks from the index (no file reading): dead code, complexity hotspots, import cycles, duplicate bodies, argument-count mismatches, C/C++ decl/def mismatches, undocumented/untested public API, TODOs. check=summary gives counts.",
+	tool(sv, "analyze", "Repo-wide static checks. check: summary (counts) | unused (dead code) | hotspots (complexity) | cycles (imports) | duplicates (bodies) | arity (argument-count mismatches) | decl-mismatch (C/C++ decl/def) | undocumented | untested (public API) | todos",
 		func(i analyzeIn) Common { return i.Common },
 		func(ctx context.Context, in analyzeIn) string { return eng.Analyze(in.Check, in.Path, in.Limit) })
 
 	type refsIn struct {
-		Name  string `json:"name" jsonschema:"identifier"`
-		Path  string `json:"path,omitempty" jsonschema:"path prefix"`
-		Limit int    `json:"limit,omitempty" jsonschema:"max lines listed, default 100"`
+		Name  string `json:"name"`
+		Path  string `json:"path,omitempty" jsonschema:"prefix"`
+		Limit int    `json:"limit,omitempty" jsonschema:"default 100"`
 		Common
 	}
-	tool(sv, "references", "All occurrences of an identifier in code (not comments/strings) with file, line and enclosing symbol. Replaces grep.",
+	tool(sv, "references", "Find all callers/usages of a function, type or variable: every occurrence in code (not comments/strings) with line, enclosing function and code line. One call instead of grep plus reading each file.",
 		func(i refsIn) Common { return i.Common },
 		func(ctx context.Context, in refsIn) string { return eng.References(in.Name, in.Path, in.Limit) })
 
@@ -209,15 +220,15 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 		Depth  int    `json:"depth,omitempty" jsonschema:"caller levels, default 3"`
 		Common
 	}
-	tool(sv, "impact", "Change impact of a symbol: transitive callers by level, affected files, tests that reach it, overriders/implementors, files importing its file.",
+	tool(sv, "impact", "Change impact of a symbol: transitive callers by level, affected files, tests reaching it, overriders/implementors, files importing its file.",
 		func(i impactIn) Common { return i.Common },
 		func(ctx context.Context, in impactIn) string { return eng.Impact(in.Target, in.Depth) })
 
 	type verifyIn struct {
-		Since string `json:"since,omitempty" jsonschema:"git ref to diff against (e.g. HEAD); default: changes since the last verify"`
+		Since string `json:"since,omitempty" jsonschema:"git ref to diff against (e.g. HEAD); default: last verify"`
 		Common
 	}
-	tool(sv, "verify", "After edits: statically checks changed code for argument-count mismatches at call sites, removed symbols still referenced, new import cycles, C/C++ decl/def mismatches; lists signature changes with caller counts.",
+	tool(sv, "verify", "After edits: checks changed code for call-site argument-count mismatches, removed symbols still referenced, new import cycles, C/C++ decl/def mismatches; lists signature changes with caller counts.",
 		func(i verifyIn) Common { return i.Common },
 		func(ctx context.Context, in verifyIn) string {
 			// make sure the latest edits are indexed (the watcher debounces)
@@ -226,11 +237,11 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 		})
 
 	type statusIn struct {
-		Reindex bool   `json:"reindex,omitempty" jsonschema:"force an incremental sync now"`
+		Reindex bool   `json:"reindex,omitempty" jsonschema:"incremental sync now"`
 		Paths   string `json:"paths,omitempty" jsonschema:"comma-separated paths to re-index"`
 		Common
 	}
-	tool(sv, "index_status", "Index statistics; optionally trigger a re-sync (normally automatic via file watcher).",
+	tool(sv, "index_status", "Index statistics; can force a re-sync (normally automatic via file watcher).",
 		func(i statusIn) Common { return i.Common },
 		func(ctx context.Context, in statusIn) string {
 			msg := ""

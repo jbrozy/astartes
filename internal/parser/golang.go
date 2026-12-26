@@ -100,7 +100,7 @@ func (w *walker) goFunc(n *sitter.Node, sc scope, recv string) {
 		node.Modifiers = append(node.Modifiers, "exported")
 	}
 	w.selfType = recv
-	w.collectCalls(node, body, w.goEnv(n), w.goCallee)
+	w.collectCalls(node, body, w.goEnv(n, nil), w.goCallee)
 	w.selfType = ""
 	node.Hash = w.bodyHash(body)
 	node.Complex = w.complexity(body)
@@ -128,7 +128,7 @@ func (w *walker) goType(spec, outer *sitter.Node, sc scope) {
 		sig = "type " + name + " struct { " + w.goFields(t) + " }"
 	}
 	if len(sig) > 500 {
-		sig = sig[:500] + "…"
+		sig = model.Truncate(sig, 500)
 	}
 	node.Signature = sig
 	if name != "" && strings.ToUpper(name[:1]) == name[:1] {

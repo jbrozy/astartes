@@ -32,7 +32,7 @@ func firstSentence(doc string) string {
 		}
 	}
 	if len(doc) > 200 {
-		doc = doc[:197] + "…"
+		doc = model.Truncate(doc, 197)
 	}
 	return doc
 }
@@ -228,5 +228,5 @@ func trimTo(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	return model.Truncate(s, n-1)
 }

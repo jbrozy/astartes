@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"maps"
 	"regexp"
 	"strings"
 	"unicode"
@@ -46,10 +47,13 @@ func (w *walker) collectCalls(owner *model.Node, body *sitter.Node, env typeEnv,
 		return
 	}
 	seen := map[string]bool{}
-	var visit func(*sitter.Node)
-	visit = func(x *sitter.Node) {
+	var visit func(*sitter.Node, typeEnv)
+	visit = func(x *sitter.Node, env typeEnv) {
 		if x == nil {
 			return
+		}
+		if x.Type() == "func_literal" && w.lang == LangGo {
+			env = w.goEnv(x, env)
 		}
 		if x.Type() == "token_tree" && w.lang == LangRust {
 			// macro arguments are not parsed into expressions: scan the text
@@ -66,10 +70,10 @@ func (w *walker) collectCalls(owner *model.Node, body *sitter.Node, env typeEnv,
 			}
 		}
 		for i := 0; i < int(x.NamedChildCount()); i++ {
-			visit(x.NamedChild(i))
+			visit(x.NamedChild(i), env)
 		}
 	}
-	visit(body)
+	visit(body, env)
 }
 
 func countArgs(args *sitter.Node) int {
@@ -613,8 +617,11 @@ func (w *walker) rsCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, bo
 
 // ---------------- Go ----------------
 
-func (w *walker) goEnv(fn *sitter.Node) typeEnv {
+// goEnv types the parameters and locals of a function or function literal.
+// outer holds the variables a literal captures (nil for declarations).
+func (w *walker) goEnv(fn *sitter.Node, outer typeEnv) typeEnv {
 	env := typeEnv{}
+	maps.Copy(env, outer)
 	addParams := func(list *sitter.Node) {
 		if list == nil {
 			return

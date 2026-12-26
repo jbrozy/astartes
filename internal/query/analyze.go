@@ -473,7 +473,7 @@ func (e *Engine) duplicates(prefix string) []string {
 	syms, _ := e.st.AllSymbols(prefix)
 	groups := map[string][]*model.Node{}
 	for _, s := range syms {
-		if s.Kind.IsCallable() && s.Hash != "" && s.Lines() >= 4 {
+		if s.Kind.IsCallable() && s.Hash != "" && !strings.HasPrefix(s.Hash, parser.TrivialHash) && s.Lines() >= 4 {
 			groups[s.Hash] = append(groups[s.Hash], s)
 		}
 	}
@@ -753,16 +753,20 @@ func (e *Engine) References(name string, prefix string, limit int) string {
 			continue
 		}
 		nodes, _ := e.st.FileNodes(s.Path)
-		var parts []string
-		for _, ln := range s.Lines {
-			parts = append(parts, fmt.Sprintf("%d%s", ln, enclosing(nodes, ln)))
-			shown++
-		}
+		src := e.readLines(s.Path, 1, s.Lines[len(s.Lines)-1])
 		more := ""
 		if s.Count > len(s.Lines) {
 			more = fmt.Sprintf(" (+%d)", s.Count-len(s.Lines))
 		}
-		fmt.Fprintf(&b, "%s: %s%s\n", s.Path, strings.Join(parts, ", "), more)
+		fmt.Fprintf(&b, "%s%s\n", s.Path, more)
+		for _, ln := range s.Lines {
+			code := ""
+			if ln <= len(src) {
+				code = ": " + trim(src[ln-1], 100)
+			}
+			fmt.Fprintf(&b, "  %d%s%s\n", ln, enclosing(nodes, ln), code)
+			shown++
+		}
 	}
 	if files == 0 {
 		return fmt.Sprintf("no references to %q\n", name)

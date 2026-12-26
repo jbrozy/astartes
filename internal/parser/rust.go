@@ -65,7 +65,7 @@ func (w *walker) rsItem(n *sitter.Node, sc scope) {
 		body := n.ChildByFieldName("body")
 		node.Signature = w.signature(n, body) + w.rsMembers(body)
 		if len(node.Signature) > 500 {
-			node.Signature = node.Signature[:500] + "…"
+			node.Signature = model.Truncate(node.Signature, 500)
 		}
 		node.Doc = w.rsDoc(n)
 		node.Attrs = w.rsAttrs(n)

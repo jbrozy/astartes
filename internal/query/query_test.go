@@ -76,7 +76,7 @@ func TestAnalysis(t *testing.T) {
 	deny(t, "unused", un, "buffer_create", "geo::Circle::accept", "geo::Circle::area", "MemBackend::put", "#main", "__new__")
 	want(t, "decl", e.Analyze("decl-mismatch", "", 0), "declaration issues: none found")
 	want(t, "impact", e.Impact("buffer_create", 0), "callers depth 1 (1): csrc/buffer.c#main")
-	want(t, "refs", e.References("buffer_append", "", 0), "csrc/buffer.c: 26 (def buffer_append), 37 (in main)")
+	want(t, "refs", e.References("buffer_append", "", 0), "csrc/buffer.c\n  26 (def buffer_append): ", "  37 (in main): ")
 	want(t, "patterns", e.Patterns("", "", 0), "singleton", "interfaces → implementations: Shape ← Circle")
 	want(t, "untested", e.Analyze("untested", "", 0), "untested public functions")
 	want(t, "hotspots", e.Analyze("hotspots", "", 0), "highest complexity")

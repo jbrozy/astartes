@@ -181,7 +181,7 @@ func (w *walker) pyClass(n *sitter.Node, sc scope, attrs []string, outer *sitter
 	if f := fields; f != "" {
 		node.Signature += " { " + f + " }"
 		if len(node.Signature) > 500 {
-			node.Signature = node.Signature[:500] + "…"
+			node.Signature = model.Truncate(node.Signature, 500)
 		}
 	}
 	if body != nil {
@@ -220,7 +220,7 @@ func cleanDocstring(s string) string {
 	}
 	out := strings.Join(lines, "\n")
 	if len(out) > 1200 {
-		out = out[:1200] + "…"
+		out = model.Truncate(out, 1200)
 	}
 	return out
 }

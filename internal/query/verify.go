@@ -112,12 +112,17 @@ func (e *Engine) Verify(ctx context.Context, sess *Session, since string) string
 		}
 	}
 
-	// 2. argument counts: call sites in changed files + calls to changed signatures
+	// 2. argument counts: call sites in changed symbols + calls to changed
+	// signatures. Untouched code in the same file is not the edit's fault.
+	changedIDs := map[string]bool{}
+	for _, c := range changes {
+		changedIDs[c.ID] = true
+	}
 	var sites []store.Site
 	for _, f := range files {
 		ss, _ := e.st.SitesIn(f)
 		for _, s := range ss {
-			if s.Path == f {
+			if s.Path == f && (changedIDs[s.Src] || s.Src == parser.FileID(f)) {
 				sites = append(sites, s)
 			}
 		}
@@ -126,7 +131,7 @@ func (e *Engine) Verify(ctx context.Context, sess *Session, since string) string
 		if c.Kind == indexer.SigChanged || c.Kind == indexer.Added {
 			ss, _ := e.st.SitesCalling(strings.TrimSuffix(c.Name, "!"))
 			for _, s := range ss {
-				if !changedFiles[s.Path] {
+				if !changedIDs[s.Src] {
 					sites = append(sites, s)
 				}
 			}
@@ -154,11 +159,11 @@ func (e *Engine) Verify(ctx context.Context, sess *Session, since string) string
 		}
 	}
 
-	// 4. declaration/definition mismatches in changed C/C++ files
+	// 4. C/C++ declaration/definition mismatches of new or changed signatures
 	for _, m := range e.declMismatch("") {
 		if strings.Contains(m, "params differ") {
-			for f := range changedFiles {
-				if strings.Contains(m, f+"#") {
+			for _, c := range changes {
+				if (c.Kind == indexer.SigChanged || c.Kind == indexer.Added) && strings.Contains(m, " "+c.ID+" ") {
 					problems = append(problems, m)
 					break
 				}
