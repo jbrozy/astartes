@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "astartes": {
+      "command": "./bin/astartes",
+      "args": ["serve", "-root", "."]
+    }
+  }
+}

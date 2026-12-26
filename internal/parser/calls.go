@@ -1,0 +1,754 @@
+package parser
+
+import (
+	"strings"
+	"unicode"
+
+	sitter "github.com/smacker/go-tree-sitter"
+
+	"github.com/astartes/astartes/internal/model"
+)
+
+// Call extraction with lightweight type inference.
+//
+// Every call is recorded as "name" or "qual<sep>name". The qualifier is a
+// package/module/namespace/type name when it is known at parse time, or a
+// deferred type expression that the query layer evaluates against the whole
+// index:
+//
+//	@ret(<call>)        the return type of <call>, e.g. @ret(NewServer)
+//	@field(<type>,<f>)  the type of field f of <type>, e.g. @field(Store,inner)
+//
+// So `self.inner.lock().unwrap().put(k)` in Rust becomes
+// "@field(Store,inner)::put", which resolves (after stripping Arc/Mutex) to
+// MemBackend::put instead of every method called put.
+
+// CallSite is one call expression.
+type CallSite struct {
+	Src   string // id of the calling symbol
+	Call  string // recorded call (qualified as above)
+	Line  int
+	NArgs int  // -1 when unknown (splats, variadic spreads)
+	Recv  bool // called through a receiver (obj.m()), not as a plain/qualified function
+}
+
+// calleeFn maps a call node to (recorded call, argument list node, receiver call).
+type calleeFn func(n *sitter.Node, env typeEnv) (string, *sitter.Node, bool)
+
+// typeEnv maps local variable names to type expressions.
+type typeEnv map[string]string
+
+// collectCalls walks body, sets owner.Calls (deduplicated) and records call
+// sites.
+func (w *walker) collectCalls(owner *model.Node, body *sitter.Node, env typeEnv, fn calleeFn) {
+	if body == nil {
+		return
+	}
+	seen := map[string]bool{}
+	var visit func(*sitter.Node)
+	visit = func(x *sitter.Node) {
+		if x == nil {
+			return
+		}
+		if call, args, recv := fn(x, env); call != "" {
+			if !seen[call] && len(owner.Calls) < 120 {
+				seen[call] = true
+				owner.Calls = append(owner.Calls, call)
+			}
+			if len(w.sites) < 50000 {
+				w.sites = append(w.sites, CallSite{Src: owner.ID, Call: call, Line: int(x.StartPoint().Row) + 1, NArgs: countArgs(args), Recv: recv})
+			}
+		}
+		for i := 0; i < int(x.NamedChildCount()); i++ {
+			visit(x.NamedChild(i))
+		}
+	}
+	visit(body)
+}
+
+func countArgs(args *sitter.Node) int {
+	if args == nil || args.HasError() {
+		return -1
+	}
+	n := 0
+	for i := 0; i < int(args.NamedChildCount()); i++ {
+		switch args.NamedChild(i).Type() {
+		case "comment", "line_comment", "block_comment":
+		case "list_splat", "dictionary_splat", "variadic_argument", "spread_element", "parenthesized_list_splat":
+			return -1
+		default:
+			n++
+		}
+	}
+	return n
+}
+
+// NormType reduces a type expression to the name of the type a value
+// behaves as: pointers/references/const/mut are dropped and ownership or
+// wrapper generics (Box, Arc, Rc, Mutex, RefCell, Option, Result,
+// unique_ptr, shared_ptr, Optional, ...) are unwrapped to their first
+// argument. Primitive types yield "".
+func NormType(s string) string {
+	s = strings.TrimSpace(s)
+	for i := 0; i < 8; i++ {
+		before := s
+		for _, p := range []string{"const ", "volatile ", "struct ", "class ", "enum ", "union ", "typename ", "mut ", "dyn ", "impl ", "&mut ", "&", "*", "'static ", "[]"} {
+			s = strings.TrimSpace(strings.TrimPrefix(s, p))
+		}
+		s = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(strings.TrimSuffix(s, "const")), "*"), "&"))
+		if s == before {
+			break
+		}
+	}
+	if lt := strings.IndexAny(s, "<["); lt > 0 {
+		outer := s[:lt]
+		base := outer
+		if i := strings.LastIndexAny(base, ":."); i >= 0 {
+			base = base[i+1:]
+		}
+		if wrapperTypes[base] {
+			inner := s[lt+1:]
+			inner = strings.TrimSuffix(strings.TrimSuffix(inner, ">"), "]")
+			return NormType(firstTopLevel(inner))
+		}
+		s = outer
+	}
+	s = strings.TrimSpace(s)
+	if primitiveTypes[s] || s == "" {
+		return ""
+	}
+	if strings.ContainsAny(s, " (){},;=") {
+		return ""
+	}
+	return s
+}
+
+func firstTopLevel(s string) string {
+	depth := 0
+	for i, r := range s {
+		switch r {
+		case '<', '[', '(':
+			depth++
+		case '>', ']', ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				return s[:i]
+			}
+		}
+	}
+	return s
+}
+
+var wrapperTypes = map[string]bool{
+	"Box": true, "Rc": true, "Arc": true, "Mutex": true, "RwLock": true, "RefCell": true, "Cell": true, "Option": true,
+	"Result": true, "Pin": true, "Cow": true, "MutexGuard": true, "Weak": true, "OnceCell": true, "OnceLock": true,
+	"unique_ptr": true, "shared_ptr": true, "weak_ptr": true, "optional": true, "reference_wrapper": true, "atomic": true,
+	"Optional": true, "Final": true, "ClassVar": true, "Type": true, "Annotated": true,
+}
+
+var primitiveTypes = map[string]bool{
+	"int": true, "char": true, "short": true, "long": true, "float": true, "double": true, "bool": true, "void": true,
+	"unsigned": true, "signed": true, "size_t": true, "ssize_t": true, "auto": true, "uint8_t": true, "uint16_t": true,
+	"uint32_t": true, "uint64_t": true, "int8_t": true, "int16_t": true, "int32_t": true, "int64_t": true,
+	"u8": true, "u16": true, "u32": true, "u64": true, "u128": true, "usize": true, "i8": true, "i16": true, "i32": true,
+	"i64": true, "i128": true, "isize": true, "f32": true, "f64": true, "str": true, "String": true, "string": true,
+	"byte": true, "rune": true, "error": true, "any": true, "interface{}": true, "uint": true, "float32": true,
+	"float64": true, "int32": true, "int64": true, "uint32": true, "uint64": true, "dict": true, "list": true,
+	"tuple": true, "set": true, "bytes": true, "None": true, "object": true, "Self": false,
+}
+
+// isTypeName guesses whether an identifier names a type (PascalCase).
+func isTypeName(s string) bool {
+	if s == "" {
+		return false
+	}
+	r := []rune(s)
+	return unicode.IsUpper(r[0]) && strings.ToUpper(s) != s
+}
+
+// retOf builds a deferred return-type expression for a recorded call.
+func retOf(call string) string {
+	if call == "" {
+		return ""
+	}
+	return "@ret(" + call + ")"
+}
+
+// fieldOf builds a deferred field-type expression.
+func fieldOf(typ, field string) string {
+	if typ == "" || field == "" {
+		return ""
+	}
+	return "@field(" + typ + "," + field + ")"
+}
+
+// transparentMethods return (a view of) their receiver: the type of
+// x.lock().unwrap() is the type of x after unwrapping wrappers.
+var transparentMethods = map[string]bool{
+	"unwrap": true, "expect": true, "clone": true, "lock": true, "read": true, "write": true, "borrow": true,
+	"borrow_mut": true, "as_ref": true, "as_mut": true, "to_owned": true, "get_mut": true, "deref": true,
+	"unwrap_or_default": true, "get": false,
+}
+
+// ---------------- Python ----------------
+
+func (w *walker) pyEnv(fn *sitter.Node) typeEnv {
+	env := typeEnv{}
+	if w.selfType != "" {
+		env["self"] = w.selfType
+		env["cls"] = w.selfType
+	}
+	if params := fn.ChildByFieldName("parameters"); params != nil {
+		for i := 0; i < int(params.NamedChildCount()); i++ {
+			p := params.NamedChild(i)
+			switch p.Type() {
+			case "typed_parameter":
+				if p.NamedChildCount() > 0 {
+					env[w.text(p.NamedChild(0))] = NormType(strings.Trim(w.text(p.ChildByFieldName("type")), `"'`))
+				}
+			case "typed_default_parameter":
+				env[w.text(p.ChildByFieldName("name"))] = NormType(strings.Trim(w.text(p.ChildByFieldName("type")), `"'`))
+			}
+		}
+	}
+	var visit func(*sitter.Node)
+	visit = func(x *sitter.Node) {
+		if x == nil {
+			return
+		}
+		switch x.Type() {
+		case "function_definition", "class_definition", "lambda":
+			return
+		case "assignment":
+			left := x.ChildByFieldName("left")
+			if left != nil && left.Type() == "identifier" {
+				if t := x.ChildByFieldName("type"); t != nil {
+					env[w.text(left)] = NormType(strings.Trim(w.text(t), `"'`))
+				} else if r := x.ChildByFieldName("right"); r != nil {
+					if t := w.pyExprType(r, env); t != "" {
+						env[w.text(left)] = t
+					}
+				}
+			}
+		case "with_item":
+			// with Foo() as f:
+			if v := x.ChildByFieldName("value"); v != nil && v.Type() == "as_pattern" && v.NamedChildCount() >= 2 {
+				if t := w.pyExprType(v.NamedChild(0), env); t != "" {
+					env[w.text(v.NamedChild(int(v.NamedChildCount())-1))] = t
+				}
+			}
+		}
+		for i := 0; i < int(x.NamedChildCount()); i++ {
+			visit(x.NamedChild(i))
+		}
+	}
+	visit(fn.ChildByFieldName("body"))
+	return env
+}
+
+func (w *walker) pyExprType(e *sitter.Node, env typeEnv) string {
+	switch e.Type() {
+	case "call":
+		f := e.ChildByFieldName("function")
+		if f != nil && f.Type() == "identifier" && isTypeName(w.text(f)) {
+			return w.text(f) // constructor
+		}
+		call, _, _ := w.pyCallee(e, env)
+		return retOf(call)
+	case "identifier":
+		return env[w.text(e)]
+	case "attribute":
+		return w.pyOperandType(e, env)
+	case "await":
+		if e.NamedChildCount() > 0 {
+			return w.pyExprType(e.NamedChild(0), env)
+		}
+	}
+	return ""
+}
+
+// pyOperandType types the object of an attribute access.
+func (w *walker) pyOperandType(obj *sitter.Node, env typeEnv) string {
+	switch obj.Type() {
+	case "identifier":
+		name := w.text(obj)
+		if w.pkgs[name] {
+			return name
+		}
+		return env[name]
+	case "attribute":
+		inner := obj.ChildByFieldName("object")
+		attr := w.text(obj.ChildByFieldName("attribute"))
+		if inner != nil && inner.Type() == "identifier" && w.pkgs[w.text(inner)] {
+			return w.text(inner) + "." + attr // os.path
+		}
+		if t := w.pyOperandType(inner, env); t != "" {
+			return fieldOf(t, attr)
+		}
+	case "call":
+		return w.pyExprType(obj, env)
+	}
+	return ""
+}
+
+func (w *walker) pyCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, bool) {
+	if n.Type() != "call" {
+		return "", nil, false
+	}
+	f := n.ChildByFieldName("function")
+	args := n.ChildByFieldName("arguments")
+	if f == nil {
+		return "", nil, false
+	}
+	switch f.Type() {
+	case "identifier":
+		return w.text(f), args, false
+	case "attribute":
+		attr := w.text(f.ChildByFieldName("attribute"))
+		obj := f.ChildByFieldName("object")
+		if obj != nil && obj.Type() == "identifier" && w.pkgs[w.text(obj)] {
+			return w.qualify(w.text(obj), attr), args, false
+		}
+		if obj != nil && obj.Type() == "call" {
+			if of := obj.ChildByFieldName("function"); of != nil && w.text(of) == "super" {
+				return w.qualify("@super("+w.selfType+")", attr), args, true
+			}
+		}
+		if t := w.pyOperandType(obj, env); t != "" {
+			return w.qualify(t, attr), args, true
+		}
+		return attr, args, true
+	}
+	return "", nil, false
+}
+
+// ---------------- C / C++ ----------------
+
+func (w *walker) cEnv(fn *sitter.Node, fd *sitter.Node) typeEnv {
+	env := typeEnv{}
+	if w.selfType != "" {
+		env["this"] = w.selfType
+	}
+	if fd != nil {
+		if params := fd.ChildByFieldName("parameters"); params != nil {
+			for i := 0; i < int(params.NamedChildCount()); i++ {
+				p := params.NamedChild(i)
+				if p.Type() == "parameter_declaration" || p.Type() == "optional_parameter_declaration" {
+					if name := w.innermostName(p.ChildByFieldName("declarator")); name != "" {
+						env[name] = NormType(w.text(p.ChildByFieldName("type")))
+					}
+				}
+			}
+		}
+	}
+	var visit func(*sitter.Node)
+	visit = func(x *sitter.Node) {
+		if x == nil {
+			return
+		}
+		if x.Type() == "lambda_expression" {
+			return
+		}
+		if x.Type() == "declaration" {
+			typ := NormType(w.text(x.ChildByFieldName("type")))
+			isAuto := strings.TrimSpace(w.text(x.ChildByFieldName("type"))) == "auto"
+			for i := 0; i < int(x.NamedChildCount()); i++ {
+				d := x.NamedChild(i)
+				if d == x.ChildByFieldName("type") {
+					continue
+				}
+				name := w.innermostName(d)
+				if name == "" {
+					continue
+				}
+				if isAuto && d.Type() == "init_declarator" {
+					if v := d.ChildByFieldName("value"); v != nil {
+						env[name] = w.cExprType(v, env)
+					}
+				} else if typ != "" {
+					env[name] = typ
+				}
+			}
+		}
+		for i := 0; i < int(x.NamedChildCount()); i++ {
+			visit(x.NamedChild(i))
+		}
+	}
+	visit(fn.ChildByFieldName("body"))
+	return env
+}
+
+func (w *walker) cExprType(e *sitter.Node, env typeEnv) string {
+	switch e.Type() {
+	case "new_expression":
+		return NormType(w.text(e.ChildByFieldName("type")))
+	case "call_expression":
+		f := e.ChildByFieldName("function")
+		if f != nil && f.Type() == "template_function" {
+			name := w.text(f.ChildByFieldName("name"))
+			if strings.HasSuffix(name, "make_unique") || strings.HasSuffix(name, "make_shared") {
+				return NormType(strings.Trim(w.text(f.ChildByFieldName("arguments")), "<>"))
+			}
+		}
+		call, _, _ := w.cCallee(e, env)
+		return retOf(call)
+	case "identifier":
+		return env[w.text(e)]
+	case "field_expression", "this":
+		return w.cOperandType(e, env)
+	}
+	return ""
+}
+
+func (w *walker) cOperandType(x *sitter.Node, env typeEnv) string {
+	switch x.Type() {
+	case "this":
+		return w.selfType
+	case "identifier":
+		return env[w.text(x)]
+	case "field_expression":
+		if t := w.cOperandType(x.ChildByFieldName("argument"), env); t != "" {
+			return fieldOf(t, w.text(x.ChildByFieldName("field")))
+		}
+	case "call_expression":
+		return w.cExprType(x, env)
+	case "parenthesized_expression", "pointer_expression":
+		if x.NamedChildCount() > 0 {
+			return w.cOperandType(x.NamedChild(int(x.NamedChildCount())-1), env)
+		}
+	case "subscript_expression":
+		// arr[i] -> element type unknown; vectors of T are unwrapped by NormType
+		return ""
+	}
+	return ""
+}
+
+func (w *walker) cCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, bool) {
+	if n.Type() != "call_expression" {
+		return "", nil, false
+	}
+	f := n.ChildByFieldName("function")
+	args := n.ChildByFieldName("arguments")
+	if f == nil {
+		return "", nil, false
+	}
+	switch f.Type() {
+	case "identifier":
+		return w.text(f), args, false
+	case "field_expression":
+		field := w.text(f.ChildByFieldName("field"))
+		if t := w.cOperandType(f.ChildByFieldName("argument"), env); t != "" {
+			return w.qualify(t, field), args, true
+		}
+		return field, args, true
+	case "qualified_identifier":
+		name, quals := w.cName(f)
+		return w.qualify(strings.Join(quals, "::"), name), args, false
+	case "template_function":
+		return w.text(f.ChildByFieldName("name")), args, false
+	}
+	return "", nil, false
+}
+
+// ---------------- Rust ----------------
+
+func (w *walker) rsEnv(fn *sitter.Node) typeEnv {
+	env := typeEnv{}
+	if w.selfType != "" {
+		env["self"] = w.selfType
+	}
+	if params := fn.ChildByFieldName("parameters"); params != nil {
+		for i := 0; i < int(params.NamedChildCount()); i++ {
+			p := params.NamedChild(i)
+			if p.Type() == "parameter" {
+				if name := w.rsPatternName(p.ChildByFieldName("pattern")); name != "" {
+					env[name] = w.rsType(w.text(p.ChildByFieldName("type")))
+				}
+			}
+		}
+	}
+	var visit func(*sitter.Node)
+	visit = func(x *sitter.Node) {
+		if x == nil {
+			return
+		}
+		if x.Type() == "closure_expression" || x.Type() == "function_item" {
+			return
+		}
+		if x.Type() == "let_declaration" {
+			name := w.rsPatternName(x.ChildByFieldName("pattern"))
+			if name != "" {
+				if t := x.ChildByFieldName("type"); t != nil {
+					env[name] = w.rsType(w.text(t))
+				} else if v := x.ChildByFieldName("value"); v != nil {
+					if t := w.rsExprType(v, env); t != "" {
+						env[name] = t
+					}
+				}
+			}
+		}
+		for i := 0; i < int(x.NamedChildCount()); i++ {
+			visit(x.NamedChild(i))
+		}
+	}
+	visit(fn.ChildByFieldName("body"))
+	return env
+}
+
+func (w *walker) rsType(s string) string {
+	t := NormType(s)
+	if t == "Self" {
+		return w.selfType
+	}
+	return t
+}
+
+func (w *walker) rsPatternName(p *sitter.Node) string {
+	if p == nil {
+		return ""
+	}
+	switch p.Type() {
+	case "identifier":
+		return w.text(p)
+	case "mut_pattern", "ref_pattern":
+		for i := 0; i < int(p.NamedChildCount()); i++ {
+			if n := w.rsPatternName(p.NamedChild(i)); n != "" {
+				return n
+			}
+		}
+	}
+	return ""
+}
+
+func (w *walker) rsExprType(e *sitter.Node, env typeEnv) string {
+	switch e.Type() {
+	case "struct_expression":
+		return w.rsType(w.text(e.ChildByFieldName("name")))
+	case "call_expression":
+		call, _, _ := w.rsCallee(e, env)
+		if call == "" {
+			return ""
+		}
+		q, name := SplitCall(call)
+		if transparentMethods[name] && q != "" {
+			return q
+		}
+		return retOf(call)
+	case "reference_expression", "try_expression", "unary_expression", "parenthesized_expression", "await_expression":
+		if e.NamedChildCount() > 0 {
+			return w.rsExprType(e.NamedChild(int(e.NamedChildCount())-1), env)
+		}
+	case "identifier", "self":
+		return env[w.text(e)]
+	case "field_expression":
+		return w.rsOperandType(e, env)
+	}
+	return ""
+}
+
+func (w *walker) rsOperandType(x *sitter.Node, env typeEnv) string {
+	switch x.Type() {
+	case "self":
+		return w.selfType
+	case "identifier":
+		return env[w.text(x)]
+	case "field_expression":
+		if t := w.rsOperandType(x.ChildByFieldName("value"), env); t != "" {
+			return fieldOf(t, w.text(x.ChildByFieldName("field")))
+		}
+	default:
+		return w.rsExprType(x, env)
+	}
+	return ""
+}
+
+func (w *walker) rsCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, bool) {
+	switch n.Type() {
+	case "call_expression":
+		f := n.ChildByFieldName("function")
+		args := n.ChildByFieldName("arguments")
+		for f != nil && f.Type() == "generic_function" {
+			f = f.ChildByFieldName("function")
+		}
+		if f == nil {
+			return "", nil, false
+		}
+		switch f.Type() {
+		case "identifier":
+			return w.text(f), args, false
+		case "field_expression":
+			field := w.text(f.ChildByFieldName("field"))
+			if t := w.rsOperandType(f.ChildByFieldName("value"), env); t != "" {
+				return w.qualify(t, field), args, true
+			}
+			return field, args, true
+		case "scoped_identifier":
+			name := w.text(f.ChildByFieldName("name"))
+			qual := stripTemplate(w.text(f.ChildByFieldName("path")))
+			if qual == "Self" || qual == "self" {
+				qual = w.selfType
+			}
+			return w.qualify(qual, name), args, false
+		}
+	case "macro_invocation":
+		m := w.text(n.ChildByFieldName("macro"))
+		if i := strings.LastIndex(m, "::"); i >= 0 {
+			m = m[i+2:]
+		}
+		switch m {
+		case "println", "print", "eprintln", "eprint", "format", "write", "writeln", "vec", "assert", "assert_eq", "assert_ne", "debug_assert", "panic", "todo", "unimplemented", "unreachable":
+			return "", nil, false // ubiquitous std macros add noise
+		}
+		return m + "!", nil, false
+	}
+	return "", nil, false
+}
+
+// ---------------- Go ----------------
+
+func (w *walker) goEnv(fn *sitter.Node) typeEnv {
+	env := typeEnv{}
+	addParams := func(list *sitter.Node) {
+		if list == nil {
+			return
+		}
+		for i := 0; i < int(list.NamedChildCount()); i++ {
+			p := list.NamedChild(i)
+			if p.Type() != "parameter_declaration" && p.Type() != "variadic_parameter_declaration" {
+				continue
+			}
+			t := NormType(w.text(p.ChildByFieldName("type")))
+			for j := 0; j < int(p.NamedChildCount()); j++ {
+				if c := p.NamedChild(j); c.Type() == "identifier" {
+					env[w.text(c)] = t
+				}
+			}
+		}
+	}
+	addParams(fn.ChildByFieldName("receiver"))
+	addParams(fn.ChildByFieldName("parameters"))
+	var visit func(*sitter.Node)
+	visit = func(x *sitter.Node) {
+		if x == nil {
+			return
+		}
+		if x.Type() == "func_literal" {
+			return
+		}
+		switch x.Type() {
+		case "short_var_declaration", "assignment_statement":
+			left, right := x.ChildByFieldName("left"), x.ChildByFieldName("right")
+			if left != nil && right != nil && right.NamedChildCount() > 0 {
+				if right.NamedChildCount() == left.NamedChildCount() {
+					for i := 0; i < int(left.NamedChildCount()); i++ {
+						if l := left.NamedChild(i); l.Type() == "identifier" {
+							if t := w.goExprType(right.NamedChild(i), env); t != "" {
+								env[w.text(l)] = t
+							}
+						}
+					}
+				} else if l := left.NamedChild(0); l.Type() == "identifier" {
+					// x, err := f()
+					if t := w.goExprType(right.NamedChild(0), env); t != "" {
+						env[w.text(l)] = t
+					}
+				}
+			}
+		case "var_spec":
+			if t := x.ChildByFieldName("type"); t != nil {
+				nt := NormType(w.text(t))
+				for j := 0; j < int(x.NamedChildCount()); j++ {
+					if c := x.NamedChild(j); c.Type() == "identifier" {
+						env[w.text(c)] = nt
+					}
+				}
+			}
+		}
+		for i := 0; i < int(x.NamedChildCount()); i++ {
+			visit(x.NamedChild(i))
+		}
+	}
+	visit(fn.ChildByFieldName("body"))
+	return env
+}
+
+func (w *walker) goExprType(e *sitter.Node, env typeEnv) string {
+	switch e.Type() {
+	case "composite_literal":
+		return NormType(w.text(e.ChildByFieldName("type")))
+	case "unary_expression":
+		if op := e.ChildByFieldName("operand"); op != nil {
+			return w.goExprType(op, env)
+		}
+	case "call_expression":
+		f := e.ChildByFieldName("function")
+		if f != nil && f.Type() == "identifier" && w.text(f) == "new" {
+			if a := e.ChildByFieldName("arguments"); a != nil && a.NamedChildCount() > 0 {
+				return NormType(w.text(a.NamedChild(0)))
+			}
+		}
+		call, _, _ := w.goCallee(e, env)
+		return retOf(call)
+	case "identifier":
+		return env[w.text(e)]
+	case "selector_expression":
+		return w.goOperandType(e, env)
+	}
+	return ""
+}
+
+func (w *walker) goOperandType(x *sitter.Node, env typeEnv) string {
+	switch x.Type() {
+	case "identifier":
+		name := w.text(x)
+		if t, ok := env[name]; ok {
+			return t
+		}
+		if w.pkgs[name] {
+			return name
+		}
+	case "selector_expression":
+		op := x.ChildByFieldName("operand")
+		field := w.text(x.ChildByFieldName("field"))
+		if op != nil && op.Type() == "identifier" && w.pkgs[w.text(op)] && env[w.text(op)] == "" {
+			return "" // pkg.Var: type unknown
+		}
+		if t := w.goOperandType(op, env); t != "" {
+			return fieldOf(t, field)
+		}
+	case "call_expression":
+		return w.goExprType(x, env)
+	case "parenthesized_expression":
+		if x.NamedChildCount() > 0 {
+			return w.goOperandType(x.NamedChild(0), env)
+		}
+	}
+	return ""
+}
+
+func (w *walker) goCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, bool) {
+	if n.Type() != "call_expression" {
+		return "", nil, false
+	}
+	f := n.ChildByFieldName("function")
+	args := n.ChildByFieldName("arguments")
+	if f == nil {
+		return "", nil, false
+	}
+	switch f.Type() {
+	case "identifier":
+		return w.text(f), args, false
+	case "selector_expression":
+		field := w.text(f.ChildByFieldName("field"))
+		op := f.ChildByFieldName("operand")
+		if op != nil && op.Type() == "identifier" && w.pkgs[w.text(op)] && env[w.text(op)] == "" {
+			return w.qualify(w.text(op), field), args, false
+		}
+		if t := w.goOperandType(op, env); t != "" {
+			return w.qualify(t, field), args, true
+		}
+		return field, args, true
+	}
+	return "", nil, false
+}

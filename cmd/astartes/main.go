@@ -1,0 +1,196 @@
+// Command astartes indexes a codebase and serves it to language models over
+// MCP (stdio). The same queries are available from the command line.
+//
+//	astartes serve  [-root DIR]          run the MCP server (indexes + watches)
+//	astartes index  [-root DIR]          incremental index update
+//	astartes <tool> [-root DIR] args...  run a query, e.g.
+//	    astartes overview
+//	    astartes explore internal/query
+//	    astartes search "parse c function declarator"
+//	    astartes describe Engine.Describe -source
+//	    astartes analyze unused
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/astartes/astartes/internal/config"
+	"github.com/astartes/astartes/internal/embed"
+	"github.com/astartes/astartes/internal/indexer"
+	"github.com/astartes/astartes/internal/mcpserver"
+	"github.com/astartes/astartes/internal/query"
+)
+
+const usage = `usage: astartes <command> [flags] [args]
+
+commands:
+  serve                        MCP server over stdio (initial index + file watcher)
+  index                        update the index incrementally and print stats
+  overview
+  explore [target] [-depth N]
+  search <query> [-kind k,k] [-path P] [-lang L] [-limit N]
+  find <name> [-kind K] [-fuzzy]
+  describe <target> [-source]
+  source <target> [-start N -end M]
+  callgraph <target> [-dir callees|callers|both] [-depth N]
+  hierarchy <type>
+  deps <file|dir>
+  patterns [pattern] [-path P]
+  analyze [check] [-path P] [-limit N]   checks: summary unused hotspots cycles duplicates arity decl-mismatch undocumented untested todos
+  refs <identifier> [-path P]
+  impact <target> [-depth N]
+  context <target|task> [-budget N]
+  verify [-since GITREF]         static checks on changes since the last index run (or a git ref)
+  status
+
+global flags: -root DIR (default .), -db PATH (default <root>/.astartes/index.db), -quiet
+`
+
+func main() {
+	if len(os.Args) < 2 || os.Args[1] == "-h" || os.Args[1] == "--help" || os.Args[1] == "help" {
+		fmt.Print(usage)
+		return
+	}
+	cmd := os.Args[1]
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	root := fs.String("root", ".", "repository root")
+	db := fs.String("db", "", "index database path")
+	quiet := fs.Bool("quiet", false, "no progress logging")
+	depth := fs.Int("depth", 0, "depth")
+	limit := fs.Int("limit", 0, "result limit")
+	kind := fs.String("kind", "", "kind filter (comma separated for search)")
+	pathF := fs.String("path", "", "path prefix filter")
+	lang := fs.String("lang", "", "language filter")
+	fuzzy := fs.Bool("fuzzy", false, "fuzzy name match")
+	source := fs.Bool("source", false, "include source")
+	start := fs.Int("start", 0, "start line")
+	end := fs.Int("end", 0, "end line")
+	dir := fs.String("dir", "both", "call graph direction")
+	budget := fs.Int("budget", 0, "token budget for context")
+	since := fs.String("since", "", "git ref for verify")
+	args := parseInterspersed(fs, os.Args[2:])
+	arg := strings.Join(args, " ")
+
+	logOut := io.Writer(os.Stderr)
+	if *quiet {
+		logOut = io.Discard
+	}
+	logger := log.New(logOut, "astartes: ", log.Ltime)
+	cfg, err := config.Load(*root)
+	if err != nil {
+		log.Fatal(err)
+	}
+	emb, err := embed.New(cfg.Embedder)
+	if err != nil {
+		log.Fatalf("embedder: %v", err)
+	}
+	ix, err := indexer.New(indexer.Options{Root: *root, DBPath: *db, Logger: logger, Embedder: emb,
+		MaxFileSize: cfg.MaxFileSize, Ignore: cfg.Ignore, Languages: cfg.Languages})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ix.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	eng := query.New(ix)
+
+	if cmd == "serve" {
+		go func() {
+			rep, err := ix.Sync(ctx)
+			if err != nil {
+				logger.Printf("initial index: %v", err)
+				return
+			}
+			logger.Printf("initial index: %s", rep)
+			if err := ix.Watch(ctx, time.Duration(cfg.WatchDebounceMs)*time.Millisecond); err != nil {
+				logger.Printf("watch: %v", err)
+			}
+		}()
+		srv := mcpserver.New(ix, eng, cfg.DefaultMaxTokens)
+		if err := srv.Run(ctx, &mcp.StdioTransport{}); err != nil && ctx.Err() == nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	// every CLI query first brings the index up to date (cheap when unchanged)
+	rep, err := ix.Sync(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if rep.Parsed+rep.Deleted > 0 || cmd == "index" {
+		logger.Print(rep)
+	}
+
+	var out string
+	switch cmd {
+	case "index", "status":
+		out = eng.Status()
+	case "overview":
+		out = eng.Overview()
+	case "explore":
+		out = eng.Explore(arg, *depth)
+	case "search":
+		var kinds []string
+		if *kind != "" {
+			kinds = strings.Split(*kind, ",")
+		}
+		out = eng.Search(arg, query.SearchOptions{Kinds: kinds, Path: *pathF, Lang: *lang, Limit: *limit})
+	case "find":
+		out = eng.FindSymbol(arg, *kind, *fuzzy, *limit)
+	case "describe":
+		out = eng.Describe(arg, *source)
+	case "source":
+		out = eng.Source(arg, *start, *end, *limit)
+	case "callgraph":
+		out = eng.CallGraph(arg, *dir, *depth)
+	case "hierarchy":
+		out = eng.TypeHierarchy(arg, *depth)
+	case "deps":
+		out = eng.Dependencies(arg)
+	case "patterns":
+		out = eng.Patterns(arg, *pathF, *limit)
+	case "analyze":
+		out = eng.Analyze(arg, *pathF, *limit)
+	case "refs":
+		out = eng.References(arg, *pathF, *limit)
+	case "impact":
+		out = eng.Impact(arg, *depth)
+	case "context":
+		out = eng.Context(nil, arg, *budget)
+	case "verify":
+		out = eng.Verify(ctx, nil, *since)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usage)
+		os.Exit(2)
+	}
+	fmt.Print(out)
+	if !strings.HasSuffix(out, "\n") {
+		fmt.Println()
+	}
+}
+
+// parseInterspersed lets flags appear before or after positional args.
+func parseInterspersed(fs *flag.FlagSet, args []string) []string {
+	var pos []string
+	for len(args) > 0 {
+		fs.Parse(args)
+		args = fs.Args()
+		if len(args) == 0 {
+			break
+		}
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+	return pos
+}
