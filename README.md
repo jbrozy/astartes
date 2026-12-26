@@ -7,7 +7,7 @@ Instead of grepping and reading whole files, the model asks questions that start
 - **Languages:** C, C++, Rust, Python (plus Go, so the project can index itself)
 - **Fully local:** tree-sitter parsing, pure-Go SQLite, in-process embeddings (feature hashing by default, or a local ONNX transformer model). No network access, unless you opt in to the [Ollama embedder](#ollama-gpu).
 - **Real-time:** a file watcher re-indexes only the files whose content changed (debounced, ~10–20 ms per update)
-- **Measured:** on this repository, one `context` call costs **14.6× fewer tokens** than reading the files involved. Call resolution precision is **1.00** vs. 0.83 for name matching (see [Benchmark](#benchmark)).
+- **Measured:** in an [A/B test with Claude Code](#ab-test-with-claude-code), finding all callers of a function cost **45% less** and took half the turns. Fixing small bugs and locating code cost the same as without ASTartes. Call resolution precision is **1.00** vs. 0.83 for name matching (see [Benchmark](#benchmark)).
 
 ## Quick start
 
@@ -187,6 +187,17 @@ python3 bench/ab/run.py run --tasks gin --reps 1       # small trial
 python3 bench/ab/run.py run --model sonnet --reps 3    # full test, 120 runs, stops at --max-usd (25)
 python3 bench/ab/run.py report --out bench/ab/results/<run>
 ```
+
+Result with Sonnet 5.6 (2026-12-26, 3 repetitions, 120 runs; all solved in both arms):
+
+| Tasks | Cost | 95% CI | Turns |
+|---|---|---|---|
+| find callers (10, of which 5 held out) | **−45%** | −54% … −35% | −50% |
+| only the 5 held-out ones | −48% | −59% … −34% | −51% |
+| fix a bug (5) | ±0% | −10% … +8% | −4% |
+| locate code (5) | ±0% | −12% … +10% | ±0% |
+
+Claude used ASTartes for the caller tasks and plain grep/Read for the others. The total therefore depends on the mix of tasks. The tasks are small; long sessions and other models are not measured.
 
 It needs `claude`, Go, Rust, CMake and a C/C++ compiler. Runs use your Claude account. User settings, plugins and other MCP servers are switched off in both arms. Add `mcp` to `--arms` to measure the server without the skill. Interrupted runs continue with `--out`. The report gives cost, tokens, turns and solve rate with a confidence interval over tasks.
 
