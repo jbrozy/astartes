@@ -1,8 +1,13 @@
 {
   // Copy to astartes.json in the repository root. Every field is optional.
 
-  // Embeddings for semantic search. "hashing" needs no files (default);
-  // "onnx" runs a local transformer model through onnxruntime;
+  // Embeddings for semantic search. "hashing" is the default: no files, no
+  // server, no network.
+  "embedder": {
+    "type": "hashing",
+    "dim": 384
+  },
+  // Optional alternatives, only used when configured here:
   // "ollama" uses an Ollama server, on the GPU when available:
   //   "embedder": {
   //     "type": "ollama",
@@ -11,15 +16,16 @@
   //     "query_prefix": "search_query: ",
   //     "doc_prefix": "search_document: "
   //   },
-  "embedder": {
-    "type": "onnx",
-    "model": "models/bge-small-en-v1.5/model.onnx",
-    "tokenizer": "models/bge-small-en-v1.5/tokenizer.json",
-    "runtime": "/opt/homebrew/lib/libonnxruntime.dylib", // or set $ONNXRUNTIME_LIB
-    "pooling": "cls",                                    // "cls" for BGE, "mean" for MiniLM/E5/GTE
-    "max_seq_len": 256,
-    "query_prefix": "Represent this sentence for searching relevant passages: "
-  },
+  // "onnx" runs a local transformer model through onnxruntime:
+  //   "embedder": {
+  //     "type": "onnx",
+  //     "model": "models/bge-small-en-v1.5/model.onnx",
+  //     "tokenizer": "models/bge-small-en-v1.5/tokenizer.json",
+  //     "runtime": "/opt/homebrew/lib/libonnxruntime.dylib", // or set $ONNXRUNTIME_LIB
+  //     "pooling": "cls",                                    // "cls" for BGE, "mean" for MiniLM/E5/GTE
+  //     "max_seq_len": 256,
+  //     "query_prefix": "Represent this sentence for searching relevant passages: "
+  //   },
 
   // extra .gitignore-style patterns (negation with "!" supported)
   "ignore": ["third_party/*", "!third_party/ours/", "*.pb.cc"], // re-include works for children of "dir/*", not of "dir/"
