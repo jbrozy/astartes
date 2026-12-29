@@ -75,3 +75,25 @@ func use() int { return add(1, 2) }
 		t.Errorf("new bad call not reported:\n%s", out)
 	}
 }
+
+// Calls through a receiver of unknown type may be broken by a new parameter.
+// They are listed apart, unless they did not fit the old parameters either.
+func TestVerifyUnknownReceiver(t *testing.T) {
+	const before = "class Client:\n    def send(self, msg): pass\n\ndef run(client, m):\n    client.send(m)\n\ndef other(sock):\n    sock.send(1, 2, 3)\n"
+	e := indexed(t, repo{"a.py": before})
+	ctx, sess := context.Background(), NewSession()
+	e.Verify(ctx, sess, "")
+	if err := os.WriteFile(filepath.Join(e.ix.Root(), "a.py"), []byte(strings.Replace(before, "self, msg", "self, msg, timeout", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ix.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	want(t, "cancelled", e.Verify(cancelled, sess, ""), "error: context canceled")
+	out := e.Verify(ctx, sess, "") // still covers the change
+	want(t, "verify", out, "possible problems (1)", "a.py:5 send(1 args) expects 2", "type of client unknown")
+	deny(t, "verify", out, "problems: none", "a.py:8")
+	want(t, "analyze", e.Analyze(ctx, "arity", "", 0), "none found", "2 more calls do not fit")
+}

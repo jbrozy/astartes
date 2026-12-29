@@ -35,7 +35,9 @@ func refactor(t *testing.T, files repo, target string, o RefactorOptions) (strin
 	if _, err := ix.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	out := New(ix).Refactor(context.Background(), nil, target, o)
+	e := New(ix)
+	testLSP(t, e)
+	out := e.Refactor(context.Background(), nil, target, o)
 	return out, func(p string) string {
 		b, err := os.ReadFile(filepath.Join(root, p))
 		if err != nil {

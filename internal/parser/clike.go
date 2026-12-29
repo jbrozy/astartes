@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"slices"
 	"strings"
 
 	sitter "github.com/smacker/go-tree-sitter"
@@ -240,14 +241,14 @@ func (w *walker) cFunction(n *sitter.Node, sc scope, outer *sitter.Node, prefix,
 	}
 	words := strings.FieldsFunc(sig, func(r rune) bool { return r == ' ' || r == '(' || r == ')' || r == '*' || r == '&' })
 	for _, m := range cModifierWords {
-		if contains(words, m) {
+		if slices.Contains(words, m) {
 			node.Modifiers = append(node.Modifiers, m)
 		}
 	}
 	if strings.Contains(prefix, "template") {
 		node.Modifiers = append(node.Modifiers, "template")
 	}
-	if w.externC && !contains(node.Modifiers, "extern") {
+	if w.externC && !slices.Contains(node.Modifiers, "extern") {
 		node.Modifiers = append(node.Modifiers, "extern")
 	}
 	if strings.HasSuffix(flat, "=0;") || strings.HasSuffix(flat, "=0") {

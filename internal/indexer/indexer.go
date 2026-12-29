@@ -110,7 +110,8 @@ func New(opts Options) (*Indexer, error) {
 	for _, l := range opts.Languages {
 		ix.langs[strings.ToLower(l)] = true
 	}
-	schemaVersion := "6/" + parser.Version
+	ix.gen.Store(1) // 0 means "nothing seen yet" to those who compare it
+	schemaVersion := "7/" + parser.Version
 	if st.Meta("embedder") != ix.emb.Name() || st.Meta("schema") != schemaVersion {
 		if err := st.Reset(); err != nil {
 			return nil, err
@@ -238,7 +239,6 @@ func (ix *Indexer) Sync(ctx context.Context) (Report, error) {
 	pc := fmt.Sprint(preferCPP)
 	if ix.st.Meta("prefer_cpp_headers") != pc {
 		force = true // header language changed: re-parse .h files
-		ix.st.SetMeta("prefer_cpp_headers", pc)
 	}
 	stored, err := ix.st.Files()
 	if err != nil {
@@ -258,15 +258,21 @@ func (ix *Indexer) Sync(ctx context.Context) (Report, error) {
 	if err != nil {
 		return rep, err
 	}
+	if force {
+		ix.st.SetMeta("prefer_cpp_headers", pc) // not before: process may have been cancelled
+	}
 	if len(gone) > 0 {
 		ix.logRemoval(gone)
+		if err := ix.st.SetMeta(treeStale, "1"); err != nil {
+			return rep, err
+		}
 		if err := ix.st.DeleteFiles(gone); err != nil {
 			return rep, err
 		}
 		ix.gen.Add(1)
 	}
 	rep.Deleted = len(gone)
-	if rep.Parsed > 0 || rep.Deleted > 0 || ix.st.Meta("tree") == "" {
+	if ix.st.Meta(treeStale) != "" || ix.st.Meta("tree") == "" {
 		if err := ix.rebuildTree(); err != nil {
 			return rep, err
 		}
@@ -313,13 +319,16 @@ func (ix *Indexer) SyncPaths(ctx context.Context, rels []string) (Report, error)
 	}
 	if len(gone) > 0 {
 		ix.logRemoval(gone)
+		if err := ix.st.SetMeta(treeStale, "1"); err != nil {
+			return rep, err
+		}
 		if err := ix.st.DeleteFiles(gone); err != nil {
 			return rep, err
 		}
 		ix.gen.Add(1)
 		rep.Deleted = len(gone)
 	}
-	if rep.Parsed > 0 || rep.Deleted > 0 {
+	if ix.st.Meta(treeStale) != "" {
 		if err := ix.rebuildTree(); err != nil {
 			return rep, err
 		}
@@ -408,6 +417,9 @@ func (ix *Indexer) process(ctx context.Context, cands []candidate, stored map[st
 			}
 			ix.changes.add(cs)
 		}
+		if err := ix.st.SetMeta(treeStale, "1"); err != nil {
+			return err
+		}
 		err := ix.st.ReplaceFiles(batch)
 		batch = batch[:0]
 		ix.gen.Add(1)
@@ -457,7 +469,7 @@ func (ix *Indexer) build(ctx context.Context, p *parser.Parser, c candidate, src
 		up.Refs[name] = store.RefInfo{Count: r.Count, Lines: r.Lines}
 	}
 	for _, c := range res.Sites {
-		up.Sites = append(up.Sites, store.SiteInfo{Src: c.Src, Call: c.Call, Line: c.Line, NArgs: c.NArgs, Recv: c.Recv})
+		up.Sites = append(up.Sites, store.SiteInfo{Src: c.Src, Call: c.Call, Line: c.Line, Pos: c.Pos, NArgs: c.NArgs, Recv: c.Recv})
 	}
 	for _, t := range res.Todos {
 		up.Todos = append(up.Todos, store.TodoInfo{Line: t.Line, Text: t.Text})
@@ -481,6 +493,11 @@ func (ix *Indexer) build(ctx context.Context, p *parser.Parser, c candidate, src
 	return up, nil
 }
 
+// treeStale is the meta key that is set while files have changed, but the
+// directory tree has not. A sync can be cancelled or killed in between, and
+// the next one sees no changed files.
+const treeStale = "tree_stale"
+
 // rebuildTree regenerates directory and repo nodes from file nodes.
 func (ix *Indexer) rebuildTree() error {
 	files, err := ix.st.AllOfKinds(model.KindFile)
@@ -503,18 +520,29 @@ func (ix *Indexer) rebuildTree() error {
 			n.Summary += "; entry points: " + capList(entries, 8)
 		}
 	}
+	only, err := ix.changedDirs(nodes)
+	if err != nil {
+		return err
+	}
 	vecs := map[string][]float32{}
 	terms := map[string]string{}
-	texts := make([]string, len(nodes))
-	for i, n := range nodes {
-		texts[i] = n.EmbeddingText()
-		terms[n.ID] = strings.Join(embed.Tokenize(texts[i]), " ")
+	var ids, texts []string
+	for _, n := range nodes {
+		if only != nil && !only[n.ID] {
+			continue
+		}
+		t := n.EmbeddingText()
+		ids, texts = append(ids, n.ID), append(texts, t)
+		terms[n.ID] = strings.Join(embed.Tokenize(t), " ")
 	}
 	embedded, embErr := embed.EmbedAll(ix.emb, texts)
 	for i, v := range embedded {
-		vecs[nodes[i].ID] = v
+		vecs[ids[i]] = v
 	}
-	if err := ix.st.ReplaceTree(nodes, vecs, terms); err != nil {
+	if err := ix.st.ReplaceTree(nodes, vecs, terms, only); err != nil {
+		return err
+	}
+	if err := ix.st.SetMeta(treeStale, ""); err != nil {
 		return err
 	}
 	if embErr != nil {
@@ -522,6 +550,34 @@ func (ix *Indexer) rebuildTree() error {
 		return ix.st.SetMeta("tree", "") // rebuilt by the next sync
 	}
 	return ix.st.SetMeta("tree", time.Now().Format(time.RFC3339))
+}
+
+// changedDirs returns the repo and dir nodes that differ from the stored ones,
+// nil if all must be written: their order is stored too, so a new or removed
+// directory changes the others.
+func (ix *Indexer) changedDirs(nodes []*model.Node) (map[string]bool, error) {
+	if ix.st.Meta("tree") == "" {
+		return nil, nil
+	}
+	old, err := ix.st.AllOfKinds(model.KindRepo, model.KindDir)
+	if err != nil || len(old) != len(nodes) {
+		return nil, err
+	}
+	stored := make(map[string]string, len(old))
+	for _, n := range old {
+		stored[n.ID] = n.Summary
+	}
+	changed := map[string]bool{}
+	for _, n := range nodes {
+		sum, ok := stored[n.ID]
+		if !ok {
+			return nil, nil
+		}
+		if sum != n.Summary {
+			changed[n.ID] = true
+		}
+	}
+	return changed, nil
 }
 
 // headerLang decides a header's language from sibling files in the same

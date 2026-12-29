@@ -16,7 +16,7 @@ import (
 )
 
 const instructions = `Index of this codebase (AST + embeddings).
-- Who calls or uses X: references(name). It is the whole answer, with enclosing functions and code lines; no grep and no opening the files.
+- Who calls or uses X: references(name). It is the whole answer, with enclosing functions and code lines; no grep and no opening the files. If other symbols share the name, pass pkg.X, Type.X or an id: only uses of that one, undecidable places apart.
 - Rename X, or change its parameters and all calls: refactor(target). One call instead of one edit per place.
 Both are loaded already. On demand via ToolSearch: explore (how X works: body, callees and call sites in one call; structure; callers, impact), search (by meaning or name), verify (after other edits: broken calls, dangling references), analyze (dead code, cycles, ...).
 Text search is as good for string literals. Open code you are about to edit with Read, since Edit requires it.
@@ -81,13 +81,17 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 	}
 
 	type refsIn struct {
-		Name  string `json:"name"`
+		Name  string `json:"name" jsonschema:"X = every use of the name; pkg.X, Type.X or an id = only that symbol"`
 		Path  string `json:"path,omitempty" jsonschema:"prefix"`
 		Limit int    `json:"limit,omitempty" jsonschema:"default 100"`
 	}
 	tool(sv, &mcp.Tool{Name: "references", Description: "Find all callers/usages of a function, type or variable: every occurrence in code (not comments/strings) with line, enclosing function and code line. One call instead of grep plus reading each file."},
 		func(refsIn) int { return 0 },
-		func(ctx context.Context, in refsIn) string { return eng.References(in.Name, in.Path, in.Limit) })
+		func(ctx context.Context, in refsIn) string {
+			// a missing caller is worse than the wait: the watcher debounces
+			ix.Sync(ctx)
+			return eng.References(ctx, in.Name, in.Path, in.Limit)
+		})
 
 	type refactorIn struct {
 		Target    string  `json:"target" jsonschema:"symbol name or id"`
@@ -117,7 +121,7 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 	tool(sv, &mcp.Tool{Name: "explore", Description: "Understand code without opening files. Symbol: signature, doc, body, callees, call sites and related types in one answer. File or dir: outline with summaries. view shows one aspect only: outline (members), source (numbered lines), describe (signature, doc, relations), callers/callees (transitive), types (bases and implementors), imports, impact (what a change affects, tests included)."},
 		func(in exploreIn) int { return in.MaxTokens },
 		func(ctx context.Context, in exploreIn) string {
-			return eng.Show(sv.sess, in.Target, query.ShowOptions{View: in.View, Depth: in.Depth, Start: in.Start, End: in.End, Budget: in.MaxTokens})
+			return eng.Show(ctx, sv.sess, in.Target, query.ShowOptions{View: in.View, Depth: in.Depth, Start: in.Start, End: in.End, Budget: in.MaxTokens})
 		})
 
 	type searchIn struct {
@@ -176,7 +180,7 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 				}
 				return rep.String() + "\n" + eng.Status()
 			}
-			return eng.Analyze(in.Check, in.Path, in.Limit)
+			return eng.Analyze(ctx, in.Check, in.Path, in.Limit)
 		})
 	return sv.s
 }

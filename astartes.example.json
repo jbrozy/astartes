@@ -30,6 +30,14 @@
   // extra .gitignore-style patterns (negation with "!" supported)
   "ignore": ["third_party/*", "!third_party/ours/", "*.pb.cc"], // re-include works for children of "dir/*", not of "dir/"
 
+  // Language servers (gopls, rust-analyzer, clangd, pyright) are used if they
+  // are installed. Another command is set with $ASTARTES_LSP_GO, _RUST, _C, _PYTHON.
+  "lsp": {
+    "enabled": true,
+    "disable": [],          // e.g. ["rust"]
+    "timeout_ms": 30000     // longest wait for one answer
+  },
+
   "max_file_size": 1048576,
   "languages": ["c", "cpp", "rust", "python", "go"],
   "watch_debounce_ms": 400,

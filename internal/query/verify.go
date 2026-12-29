@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -41,9 +42,14 @@ func (e *Engine) Verify(ctx context.Context, sess *Session, since string) string
 		var seq uint64
 		changes, seq = e.ix.Changes(after)
 		if sess != nil {
-			sess.mu.Lock()
-			sess.verifySeq = seq
-			sess.mu.Unlock()
+			defer func() {
+				if ctx.Err() != nil {
+					return // cancelled: the next verify covers these changes again
+				}
+				sess.mu.Lock()
+				sess.verifySeq = max(sess.verifySeq, seq)
+				sess.mu.Unlock()
+			}()
 		}
 		seen := map[string]bool{}
 		for _, c := range changes {
@@ -66,7 +72,7 @@ func (e *Engine) Verify(ctx context.Context, sess *Session, since string) string
 	fmt.Fprintf(&b, "verify: %d files (%s); symbols +%d -%d ~sig %d ~body %d\n", len(files), capStr(files, 10),
 		count[indexer.Added], count[indexer.Removed], count[indexer.SigChanged], count[indexer.BodyChanged])
 
-	var problems, info []string
+	var problems, possible, info []string
 	changedFiles := map[string]bool{}
 	for _, f := range files {
 		changedFiles[f] = true
@@ -118,6 +124,7 @@ func (e *Engine) Verify(ctx context.Context, sess *Session, since string) string
 	for _, c := range changes {
 		changedIDs[c.ID] = true
 	}
+	q := e.lookup(ctx)
 	var sites []store.Site
 	for _, f := range files {
 		ss, _ := e.st.SitesIn(f)
@@ -140,13 +147,28 @@ func (e *Engine) Verify(ctx context.Context, sess *Session, since string) string
 			n, _ := e.st.Get(c.ID)
 			callers := 0
 			if n != nil {
-				callers = len(e.callers([]*model.Node{n}, 1000))
+				callers = len(e.callers(q, []*model.Node{n}, 1000))
 			}
 			info = append(info, fmt.Sprintf("  signature changed: %s `%s` → `%s` (%d callers)", c.ID, trim(c.OldSig, 100), trim(c.NewSig, 100), callers))
 		}
 	}
-	for _, a := range e.arityIssues(sites) {
-		problems = append(problems, a)
+	issues, err := e.arityIssues(ctx, sites)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	oldSig := map[string]string{}
+	for _, c := range changes {
+		if c.Kind == indexer.SigChanged {
+			oldSig[c.ID] = c.OldSig
+		}
+	}
+	for _, i := range issues {
+		switch {
+		case !i.open:
+			problems = append(problems, i.text)
+		case changedIDs[i.site.Src] || slices.ContainsFunc(i.targets, func(t *model.Node) bool { return fitted(i.site, t, oldSig[t.ID]) }):
+			possible = append(possible, i.text)
+		}
 	}
 
 	// 3. new import cycles touching changed files
@@ -189,15 +211,38 @@ func (e *Engine) Verify(ctx context.Context, sess *Session, since string) string
 		}
 	}
 
-	if len(problems) == 0 {
+	if len(problems) == 0 && len(possible) == 0 {
 		b.WriteString("problems: none\n")
-	} else {
-		fmt.Fprintf(&b, "problems (%d):\n%s\n", len(problems), strings.Join(dedupeStrings(problems), "\n"))
+	}
+	if len(problems) > 0 {
+		fmt.Fprintf(&b, "problems (%d):\n%s\n", len(problems), strings.Join(model.Dedupe(problems), "\n"))
+	}
+	if possible = model.Dedupe(possible); len(possible) > 0 {
+		fmt.Fprintf(&b, "%s (%d), check whether these mean the symbol:\n%s\n", possibleProblems, len(possible), strings.Join(possible[:min(len(possible), 20)], "\n"))
+		if len(possible) > 20 {
+			fmt.Fprintf(&b, "  (+%d more)\n", len(possible)-20)
+		}
 	}
 	if len(info) > 0 {
-		fmt.Fprintf(&b, "info:\n%s\n", strings.Join(dedupeStrings(info), "\n"))
+		fmt.Fprintf(&b, "info:\n%s\n", strings.Join(model.Dedupe(info), "\n"))
 	}
 	return b.String()
+}
+
+// possibleProblems heads the calls that do not fit, but may mean something
+// else because the type of their receiver is not known.
+const possibleProblems = "possible problems"
+
+// fitted reports whether an untouched call matched the parameters before
+// they changed. If it did not, it most likely calls something else.
+func fitted(s store.Site, t *model.Node, oldSig string) bool {
+	if oldSig == "" {
+		return false
+	}
+	old := *t
+	old.Signature = oldSig
+	lo, hi, ok := paramRange(&old, s.Recv || s.Callee != old.Name)
+	return !ok || s.NArgs >= lo && (hi < 0 || s.NArgs <= hi)
 }
 
 // collapseChanges keeps the latest change per symbol (a symbol edited

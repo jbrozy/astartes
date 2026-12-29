@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	sitter "github.com/smacker/go-tree-sitter"
@@ -144,7 +145,7 @@ func field(p *sitter.Node, name string, n *sitter.Node) bool { return is(p.Child
 // ancestor returns the nearest ancestor of one of the given types.
 func ancestor(n *sitter.Node, types ...string) *sitter.Node {
 	for p := n.Parent(); p != nil; p = p.Parent() {
-		if contains(types, p.Type()) {
+		if slices.Contains(types, p.Type()) {
 			return p
 		}
 	}
@@ -519,6 +520,9 @@ func (s *occScan) goRole(n *sitter.Node, o *Occurrence, hide func(*sitter.Node, 
 	}
 	switch p.Type() {
 	case "function_declaration", "method_declaration", "method_elem", "method_spec":
+		if field(p, "result", n) {
+			return // func f() T
+		}
 		o.Role = RoleDef
 		o.Params = s.list(p.ChildByFieldName("parameters"))
 	case "type_spec", "type_alias":

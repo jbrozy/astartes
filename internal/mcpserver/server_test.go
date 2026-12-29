@@ -100,6 +100,13 @@ func TestTools(t *testing.T) {
 			t.Errorf("%s %v: missing %q in:\n%s", x.tool, x.in, x.want, out)
 		}
 	}
+	// no watcher runs here: references must notice new files itself
+	if err := os.WriteFile(filepath.Join(root, "new.go"), []byte("package a\n\nfunc late() int { return Sum(1, 2, 3) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out := call("references", args{"name": "Sum"}); !strings.Contains(out, "(def late)") {
+		t.Errorf("new file missing in:\n%s", out)
+	}
 	if got, _ := os.ReadFile(filepath.Join(root, "a.go")); !strings.Contains(string(got), "return Sum(1, 2, 0)") {
 		t.Errorf("file not changed:\n%s", got)
 	}

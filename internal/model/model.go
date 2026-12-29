@@ -108,3 +108,16 @@ func (n *Node) EmbeddingText() string {
 	}
 	return b.String()
 }
+
+// Dedupe returns l without repeated strings, in the order of first occurrence.
+func Dedupe(l []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range l {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}

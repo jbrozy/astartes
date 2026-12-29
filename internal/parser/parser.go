@@ -39,7 +39,7 @@ const (
 
 // Version changes whenever extraction output changes; a different stored
 // version triggers a full re-index.
-const Version = "15"
+const Version = "18"
 
 // maxBody caps the raw text kept per node for pattern detection.
 const maxBody = 32 * 1024
@@ -349,6 +349,9 @@ type walker struct {
 	// externC is set inside extern "C" { ... } blocks.
 	externC bool
 	sites   []CallSite
+	// scopes holds the types of the variables that a Go statement in goScopes
+	// declares, by its start.
+	scopes map[uint32]typeEnv
 	// scan is a member name whose receiver types go to members, by the byte
 	// offset of the name.
 	scan    string
@@ -454,7 +457,7 @@ func (w *walker) leadingComments(n *sitter.Node, skip ...string) string {
 			break
 		}
 		t := prev.Type()
-		if contains(skip, t) {
+		if slices.Contains(skip, t) {
 			cur = prev
 			expect = int(prev.StartPoint().Row)
 			continue
@@ -530,15 +533,6 @@ func (w *walker) complexity(n *sitter.Node) int {
 // ---- small helpers ----
 
 func collapse(s string) string { return strings.Join(strings.Fields(s), " ") }
-
-func contains(l []string, s string) bool {
-	for _, x := range l {
-		if x == s {
-			return true
-		}
-	}
-	return false
-}
 
 func dedupe(l []string) []string {
 	seen := map[string]bool{}

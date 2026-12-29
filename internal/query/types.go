@@ -24,7 +24,10 @@ type typeCache struct {
 	gen   uint64
 	eval  map[string]evalResult
 	bases map[string][]string
+	types map[string]bool          // answers of isRepoType by language and name
 	syms  map[string][]*model.Node // short name -> symbols (lazy)
+	space map[string]bool          // names of C++ namespaces, set with syms
+	mods  map[string]bool          // "lang name" of namespaces and modules, set with syms
 }
 
 // symbolsNamed returns all symbols with a short name, from an in-memory
@@ -37,14 +40,23 @@ func (e *Engine) symbolsNamed(names []string) []*model.Node {
 	if idx == nil {
 		all, _ := e.st.AllSymbols("")
 		idx = make(map[string][]*model.Node, len(all))
+		space, mods := map[string]bool{}, map[string]bool{}
 		for _, s := range all {
+			if s.Kind == model.KindNamespace && langGroup(s.Lang) == "c" {
+				for _, name := range strings.Split(s.Name, "::") { // namespace a::b
+					space[name] = true
+				}
+			}
+			if s.Kind == model.KindNamespace {
+				mods[s.Lang+" "+s.Name] = true
+			}
 			if s.Kind == model.KindNamespace || s.Kind == model.KindImpl {
 				continue
 			}
 			idx[s.Name] = append(idx[s.Name], s)
 		}
 		e.mu.Lock()
-		c.syms = idx
+		c.syms, c.space, c.mods = idx, space, mods
 		e.mu.Unlock()
 	}
 	var out []*model.Node
@@ -59,6 +71,15 @@ func (e *Engine) symbolsNamed(names []string) []*model.Node {
 	return out
 }
 
+// isNamespace reports whether a C++ namespace has this name.
+func (e *Engine) isNamespace(name string) bool {
+	e.symbolsNamed(nil) // fills the cache
+	c := e.cache()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return c.space[name]
+}
+
 type evalResult struct {
 	t     string
 	known bool
@@ -69,7 +90,7 @@ func (e *Engine) cache() *typeCache {
 	defer e.mu.Unlock()
 	g := e.ix.Generation()
 	if e.tc == nil || e.tc.gen != g {
-		e.tc = &typeCache{gen: g, eval: map[string]evalResult{}, bases: map[string][]string{}}
+		e.tc = &typeCache{gen: g, eval: map[string]evalResult{}, bases: map[string][]string{}, types: map[string]bool{}}
 	}
 	return e.tc
 }
@@ -94,6 +115,19 @@ func (e *Engine) qualMatch(qual string, n *model.Node) bool {
 		return true
 	}
 	return e.typeCovers(t, n)
+}
+
+// knownReceiver reports whether the type behind a call qualifier is known, so
+// that a match by qualMatch is more than a match by name.
+func (e *Engine) knownReceiver(qual, lang string) bool {
+	if qual == "" {
+		return false
+	}
+	if strings.HasPrefix(qual, "@super(") {
+		return true
+	}
+	_, known := e.evalType(qual, lang, 0)
+	return known
 }
 
 // typeCovers reports whether a member of type t (or of one of its bases)
@@ -275,11 +309,31 @@ const external = "~external"
 // module) defined in the repository.
 func (e *Engine) isRepoType(t, lang string) bool {
 	seg := lastSeg(t)
-	ns, _ := e.st.FindByName(seg, false, 10)
-	for _, n := range ns {
-		if n.Lang == lang && n.Name == seg && (n.Kind.IsType() || n.Kind == model.KindNamespace) {
+	c, key := e.cache(), lang+" "+seg
+	e.mu.Lock()
+	is, ok := c.types[key]
+	e.mu.Unlock()
+	if !ok {
+		is = e.findRepoType(seg, lang)
+		e.mu.Lock()
+		c.types[key] = is
+		e.mu.Unlock()
+	}
+	return is
+}
+
+func (e *Engine) findRepoType(seg, lang string) bool {
+	for _, n := range e.symbolsNamed([]string{seg}) {
+		if n.Lang == lang && n.Kind.IsType() {
 			return true
 		}
+	}
+	c := e.cache()
+	e.mu.Lock()
+	mod := c.mods[lang+" "+seg]
+	e.mu.Unlock()
+	if mod {
+		return true
 	}
 	if lang == "go" || lang == "python" {
 		files, _ := e.st.FilePaths()
@@ -373,7 +427,7 @@ func returnType(n *model.Node) string {
 			rt = firstTopLevelGo(strings.TrimSuffix(strings.TrimPrefix(rt, "("), ")"))
 		}
 	case "c", "cpp":
-		if has(n.Modifiers, "constructor") || has(n.Modifiers, "destructor") {
+		if slices.Contains(n.Modifiers, "constructor") || slices.Contains(n.Modifiers, "destructor") {
 			return ""
 		}
 		i := strings.Index(sig, n.Name+"(")
@@ -452,8 +506,7 @@ func (e *Engine) fieldType(typeName, field, lang string, depth int) string {
 		return ""
 	}
 	seg := lastSeg(typeName)
-	types, _ := e.st.FindByName(seg, false, 20)
-	for _, t := range types {
+	for _, t := range e.symbolsNamed([]string{seg}) {
 		if t.Lang != lang || !(t.Kind == model.KindStruct || t.Kind == model.KindClass || t.Kind == model.KindUnion) || t.Name != seg {
 			continue
 		}

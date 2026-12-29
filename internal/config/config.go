@@ -16,6 +16,11 @@
 //	  "ignore": ["generated/", "*.pb.cc"],  // extra .gitignore-style patterns
 //	  "max_file_size": 1048576,
 //	  "languages": ["c", "cpp", "rust", "python", "go"],
+//	  "lsp": {                             // language servers, used if installed
+//	    "enabled": true,
+//	    "disable": ["rust"],               // go, rust, c, python
+//	    "timeout_ms": 30000                // longest wait for one answer
+//	  },
 //	  "watch_debounce_ms": 400,
 //	  "default_max_tokens": 6000
 //	}
@@ -47,9 +52,18 @@ type Embedder struct {
 	DocPrefix   string `json:"doc_prefix"`
 }
 
+// LSP configures the language servers. Their commands cannot be set here but
+// only with $ASTARTES_LSP_<LANG>: this file comes with the repository.
+type LSP struct {
+	Enabled   *bool    `json:"enabled"`
+	Disable   []string `json:"disable"`
+	TimeoutMs int      `json:"timeout_ms"`
+}
+
 // Config is the repository configuration.
 type Config struct {
 	Embedder         Embedder `json:"embedder"`
+	LSP              LSP      `json:"lsp"`
 	Ignore           []string `json:"ignore"`
 	MaxFileSize      int64    `json:"max_file_size"`
 	Languages        []string `json:"languages"`
@@ -61,6 +75,7 @@ type Config struct {
 func Default() Config {
 	return Config{
 		Embedder:         Embedder{Type: "hashing", Dim: 384, MaxSeqLen: 256},
+		LSP:              LSP{TimeoutMs: 30000},
 		MaxFileSize:      1 << 20,
 		WatchDebounceMs:  400,
 		DefaultMaxTokens: 6000,
@@ -89,6 +104,9 @@ func Load(root string) (Config, error) {
 	}
 	if c.Embedder.MaxSeqLen <= 0 {
 		c.Embedder.MaxSeqLen = d.Embedder.MaxSeqLen
+	}
+	if c.LSP.TimeoutMs <= 0 {
+		c.LSP.TimeoutMs = d.LSP.TimeoutMs
 	}
 	if c.MaxFileSize <= 0 {
 		c.MaxFileSize = d.MaxFileSize

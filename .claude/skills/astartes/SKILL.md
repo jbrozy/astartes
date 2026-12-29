@@ -3,7 +3,7 @@ name: astartes
 description: Which astartes tool answers which question about this codebase. Load only if the choice is unclear.
 ---
 
-- callers, usages: `references`
+- callers, usages: `references`; for a name that several symbols share, pass `pkg.X`, `Type.X` or an id
 - rename a symbol, or change its parameters and all calls: `refactor`
 - how a symbol works, structure of a file or dir, repo overview: `explore`; one aspect with `view` (source, describe, callers, callees, types, imports, impact)
 - code by meaning or by name: `search`

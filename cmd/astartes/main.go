@@ -47,7 +47,7 @@ commands:
   deps <file|dir>
   patterns [pattern] [-path P]
   analyze [check] [-path P] [-limit N]   checks: summary unused hotspots cycles duplicates arity decl-mismatch undocumented untested todos
-  refs <identifier> [-path P]
+  refs <name|pkg.name|id> [-path P] [-limit N]   a plain name lists every use of the name, the others only that symbol's
   impact <target> [-depth N]
   context <target|task> [-budget N]
   refactor <target> [-rename NEW] [-args TPL] [-params TPL] [-dry] [-uncertain skip|change|path:line,...]
@@ -113,6 +113,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	eng := query.New(ix)
+	defer eng.UseLSP(cfg.LSP, logger)()
 
 	if cmd == "serve" {
 		go func() {
@@ -159,11 +160,11 @@ func main() {
 	case "find":
 		out = eng.FindSymbol(arg, *fuzzy, query.SearchOptions{Kinds: kinds, Path: *pathF, Lang: *lang, Limit: *limit})
 	case "describe":
-		out = eng.Describe(arg, *source)
+		out = eng.Describe(ctx, arg, *source)
 	case "source":
 		out = eng.Source(arg, *start, *end, *limit)
 	case "callgraph":
-		out = eng.CallGraph(arg, *dir, *depth)
+		out = eng.CallGraph(ctx, arg, *dir, *depth)
 	case "hierarchy":
 		out = eng.TypeHierarchy(arg, *depth)
 	case "deps":
@@ -171,13 +172,13 @@ func main() {
 	case "patterns":
 		out = eng.Patterns(arg, *pathF, *limit)
 	case "analyze":
-		out = eng.Analyze(arg, *pathF, *limit)
+		out = eng.Analyze(ctx, arg, *pathF, *limit)
 	case "refs":
-		out = eng.References(arg, *pathF, *limit)
+		out = eng.References(ctx, arg, *pathF, *limit)
 	case "impact":
-		out = eng.Impact(arg, *depth)
+		out = eng.Impact(ctx, arg, *depth)
 	case "context":
-		out = eng.Context(nil, arg, *budget)
+		out = eng.Context(ctx, nil, arg, *budget)
 	case "refactor":
 		o := query.RefactorOptions{Rename: *rename, DryRun: *dry, Uncertain: *uncertain}
 		fs.Visit(func(f *flag.Flag) { // an empty template is valid: no arguments

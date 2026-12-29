@@ -1,9 +1,11 @@
 package query
 
 import (
+	"context"
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -30,7 +32,7 @@ var Checks = map[string]string{
 }
 
 // Analyze runs one static check under an optional path prefix.
-func (e *Engine) Analyze(check, prefix string, limit int) string {
+func (e *Engine) Analyze(ctx context.Context, check, prefix string, limit int) string {
 	prefix = strings.TrimPrefix(prefix, "./")
 	if limit <= 0 {
 		limit = 40
@@ -45,7 +47,15 @@ func (e *Engine) Analyze(check, prefix string, limit int) string {
 	case "duplicates":
 		return render("duplicate bodies", e.duplicates(prefix), limit)
 	case "arity":
-		return render("argument count mismatches", e.arity(prefix), limit)
+		wrong, open, err := e.arity(ctx, prefix)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		out := render("argument count mismatches", wrong, limit)
+		if open > 0 {
+			out += fmt.Sprintf("(%d more calls do not fit a symbol of that name, but may mean something else: their receiver type is unknown)\n", open)
+		}
+		return out
 	case "decl-mismatch":
 		return render("declaration issues", e.declMismatch(prefix), limit)
 	case "undocumented":
@@ -55,7 +65,7 @@ func (e *Engine) Analyze(check, prefix string, limit int) string {
 	case "todos":
 		return e.todos(prefix, limit)
 	case "summary", "":
-		return e.healthSummary(prefix)
+		return e.healthSummary(ctx, prefix)
 	}
 	var names []string
 	for k, v := range Checks {
@@ -81,7 +91,11 @@ func render(title string, items []string, limit int) string {
 	return b.String()
 }
 
-func (e *Engine) healthSummary(prefix string) string {
+func (e *Engine) healthSummary(ctx context.Context, prefix string) string {
+	wrong, _, err := e.arity(ctx, prefix)
+	if err != nil {
+		return "error: " + err.Error()
+	}
 	var b strings.Builder
 	counts := []struct {
 		name string
@@ -90,7 +104,7 @@ func (e *Engine) healthSummary(prefix string) string {
 		{"unused", len(e.unused(prefix))},
 		{"cycles", len(e.cycles(prefix))},
 		{"duplicates", len(e.duplicates(prefix))},
-		{"arity", len(e.arity(prefix))},
+		{"arity", len(wrong)},
 		{"decl-mismatch", len(e.declMismatch(prefix))},
 		{"undocumented", len(e.undocumented(prefix))},
 		{"untested", len(e.untested(prefix))},
@@ -122,12 +136,12 @@ func isPublic(n *model.Node) bool {
 		}
 		return false
 	case "go":
-		return has(n.Modifiers, "exported")
+		return slices.Contains(n.Modifiers, "exported")
 	case "c", "cpp":
-		if has(n.Modifiers, "static") && !(n.Kind == model.KindMethod || n.Kind == model.KindDeclaration) {
+		if slices.Contains(n.Modifiers, "static") && !(n.Kind == model.KindMethod || n.Kind == model.KindDeclaration) {
 			return false
 		}
-		if has(n.Modifiers, "private") || has(n.Modifiers, "protected") {
+		if slices.Contains(n.Modifiers, "private") || slices.Contains(n.Modifiers, "protected") {
 			return false
 		}
 		if strings.HasPrefix(n.QualName, "(anonymous)") || strings.Contains(n.QualName, "::(anonymous)") ||
@@ -146,16 +160,7 @@ func isNestedFunc(n *model.Node) bool {
 	return n.Kind == model.KindFunction && strings.Contains(n.QualName, ".")
 }
 
-func has(l []string, s string) bool {
-	for _, x := range l {
-		if x == s {
-			return true
-		}
-	}
-	return false
-}
-
-func isTestNode(n *model.Node) bool { return has(n.Patterns, "test") || isTestPath(n.Path) }
+func isTestNode(n *model.Node) bool { return slices.Contains(n.Patterns, "test") || isTestPath(n.Path) }
 
 func isTestPath(p string) bool {
 	b := path.Base(p)
@@ -176,8 +181,8 @@ func entryLike(n *model.Node) bool {
 		return true
 	case dunder.MatchString(n.Name):
 		return true
-	case has(n.Modifiers, "constructor"), has(n.Modifiers, "destructor"), has(n.Modifiers, "operator"),
-		has(n.Modifiers, "override"), has(n.Modifiers, "virtual"), has(n.Modifiers, "pure-virtual"), has(n.Modifiers, "deleted"):
+	case slices.Contains(n.Modifiers, "constructor"), slices.Contains(n.Modifiers, "destructor"), slices.Contains(n.Modifiers, "operator"),
+		slices.Contains(n.Modifiers, "override"), slices.Contains(n.Modifiers, "virtual"), slices.Contains(n.Modifiers, "pure-virtual"), slices.Contains(n.Modifiers, "deleted"):
 		return true
 	case n.Lang == "rust" && (n.Name == "new" || n.Name == "drop" || n.Name == "fmt" || n.Name == "from" || n.Name == "default"):
 		return true
@@ -194,11 +199,11 @@ func entryLike(n *model.Node) bool {
 				return true
 			}
 		}
-		if has(n.Modifiers, "extern") {
+		if slices.Contains(n.Modifiers, "extern") {
 			return true
 		}
 	case n.Lang == "c" || n.Lang == "cpp":
-		if has(n.Modifiers, "extern") {
+		if slices.Contains(n.Modifiers, "extern") {
 			return true
 		}
 	}
@@ -269,11 +274,11 @@ func (e *Engine) unused(prefix string) []string {
 func privateScope(n *model.Node) string {
 	switch n.Lang {
 	case "go":
-		if !has(n.Modifiers, "exported") {
+		if !slices.Contains(n.Modifiers, "exported") {
 			return "dir"
 		}
 	case "c", "cpp":
-		if has(n.Modifiers, "static") && n.Kind == model.KindFunction && !isHeader(n.Path) {
+		if slices.Contains(n.Modifiers, "static") && n.Kind == model.KindFunction && !isHeader(n.Path) {
 			return "file" // static in a header is visible to every includer
 		}
 	case "python":
@@ -593,7 +598,7 @@ func (e *Engine) declMismatch(prefix string) []string {
 		if (d.Lang != "c" && d.Lang != "cpp") || !strings.HasPrefix(d.Path, prefix) {
 			continue
 		}
-		if has(d.Modifiers, "pure-virtual") || has(d.Modifiers, "deleted") || has(d.Modifiers, "friend") || has(d.Modifiers, "extern") {
+		if slices.Contains(d.Modifiers, "pure-virtual") || slices.Contains(d.Modifiers, "deleted") || slices.Contains(d.Modifiers, "friend") || slices.Contains(d.Modifiers, "extern") {
 			continue
 		}
 		cands := defs[d.QualName]
@@ -723,83 +728,15 @@ func (e *Engine) todos(prefix string, limit int) string {
 	return b.String()
 }
 
-// ---- references ----
-
-// References lists every file/line where an identifier occurs (definitions
-// included, comments and strings excluded), with the enclosing symbol.
-func (e *Engine) References(name string, prefix string, limit int) string {
-	name = strings.TrimSpace(name)
-	if i := strings.LastIndexAny(name, ".:#"); i >= 0 {
-		name = name[i+1:]
-	}
-	name = strings.TrimSuffix(name, "!")
-	if limit <= 0 {
-		limit = 100
-	}
-	sites, err := e.st.References(name)
-	if err != nil {
-		return "error: " + err.Error()
-	}
-	var b strings.Builder
-	total, files := 0, 0
-	shown := 0
-	for _, s := range sites {
-		if !strings.HasPrefix(s.Path, prefix) {
-			continue
-		}
-		total += s.Count
-		files++
-		if shown >= limit {
-			continue
-		}
-		nodes, _ := e.st.FileNodes(s.Path)
-		src := e.readLines(s.Path, 1, s.Lines[len(s.Lines)-1])
-		more := ""
-		if s.Count > len(s.Lines) {
-			more = fmt.Sprintf(" (+%d)", s.Count-len(s.Lines))
-		}
-		fmt.Fprintf(&b, "%s%s\n", s.Path, more)
-		for _, ln := range s.Lines {
-			code := ""
-			if ln <= len(src) {
-				code = ": " + trim(src[ln-1], 100)
-			}
-			fmt.Fprintf(&b, "  %d%s%s\n", ln, enclosing(nodes, ln), code)
-			shown++
-		}
-	}
-	if files == 0 {
-		return fmt.Sprintf("no references to %q\n", name)
-	}
-	return fmt.Sprintf("%q: %d occurrences in %d files\n", name, total, files) + b.String()
-}
-
-// enclosing names the innermost symbol containing a line, as "(in X)".
-func enclosing(nodes []*model.Node, ln int) string {
-	var best *model.Node
-	for _, n := range nodes {
-		if n.Kind == model.KindFile || ln < n.StartLine || ln > n.EndLine {
-			continue
-		}
-		if best == nil || n.Lines() <= best.Lines() {
-			best = n
-		}
-	}
-	if best == nil {
-		return ""
-	}
-	if best.StartLine == ln && best.Kind != model.KindNamespace {
-		return " (def " + best.QualName + ")"
-	}
-	return " (in " + best.QualName + ")"
-}
-
 // ---- impact ----
+
+// partlyByName follows callers that no language server confirmed in full.
+const partlyByName = "note: not all calls were checked by the language server; the rest is matched by name\n"
 
 // Impact answers "what is affected if I change X": transitive callers,
 // files including the defining file, derived types, overriding methods and
 // the tests that reach it.
-func (e *Engine) Impact(target string, depth int) string {
+func (e *Engine) Impact(ctx context.Context, target string, depth int) string {
 	n, msg := e.one(target)
 	if n == nil {
 		return msg
@@ -812,12 +749,13 @@ func (e *Engine) Impact(target string, depth int) string {
 
 	// callers, transitively
 	if n.Kind.IsCallable() || n.Kind == model.KindDeclaration || n.Kind == model.KindMacro || n.Kind.IsType() {
+		q := e.lookup(ctx)
 		seen := map[string]bool{n.ID: true}
 		frontier := []*model.Node{n}
 		var levels [][]*model.Node
 		var tests []string
 		for d := 0; d < depth && len(frontier) > 0; d++ {
-			callers := e.callers(frontier, 500)
+			callers := e.callers(q, frontier, 500)
 			if n.Kind.IsType() && d == 0 {
 				// constructors / type references count as uses
 				callers = append(callers, e.typeUsers(n)...)
@@ -852,6 +790,9 @@ func (e *Engine) Impact(target string, depth int) string {
 		}
 		if total == 0 {
 			b.WriteString("callers: none found\n")
+		}
+		if q.partial {
+			b.WriteString(partlyByName)
 		}
 		affected := map[string]bool{}
 		for _, lvl := range levels {

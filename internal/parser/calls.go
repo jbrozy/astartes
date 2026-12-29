@@ -30,6 +30,7 @@ type CallSite struct {
 	Src   string // id of the calling symbol
 	Call  string // recorded call (qualified as above)
 	Line  int
+	Pos   int  // byte offset of the argument list, -1 if there is none
 	NArgs int  // -1 when unknown (splats, variadic spreads)
 	Recv  bool // called through a receiver (obj.m()), not as a plain/qualified function
 }
@@ -127,19 +128,42 @@ func (w *walker) collectCalls(owner *model.Node, body *sitter.Node, env typeEnv,
 			w.memberType(x, env)
 		}
 		if call, args, recv := fn(x, env); call != "" {
-			if !seen[call] && len(owner.Calls) < 120 {
-				seen[call] = true
-				owner.Calls = append(owner.Calls, call)
+			pos := -1
+			if args != nil {
+				pos = int(args.StartByte())
 			}
-			if len(w.sites) < 50000 {
-				w.sites = append(w.sites, CallSite{Src: owner.ID, Call: call, Line: int(x.StartPoint().Row) + 1, NArgs: countArgs(args), Recv: recv})
-			}
+			w.addCall(owner, seen, CallSite{Src: owner.ID, Call: call, Line: int(x.StartPoint().Row) + 1, Pos: pos, NArgs: countArgs(args), Recv: recv})
+		}
+		inner := env
+		if vars := w.scopes[x.StartByte()]; vars != nil && goScopes[x.Type()] {
+			inner = maps.Clone(env)
+			maps.Copy(inner, vars)
 		}
 		for i := 0; i < int(x.NamedChildCount()); i++ {
-			visit(x.NamedChild(i), env)
+			if c := x.NamedChild(i); goSeesOuter(x, c) {
+				visit(c, env)
+			} else {
+				visit(c, inner)
+			}
 		}
 	}
 	visit(body, env)
+}
+
+// maxSites is the number of call sites per file that are recorded one by one.
+// Beyond it only the first call of each function to each callee is, which
+// keeps the callers of a symbol complete in huge generated files.
+const maxSites = 50000
+
+func (w *walker) addCall(owner *model.Node, seen map[string]bool, s CallSite) {
+	first := !seen[s.Call]
+	seen[s.Call] = true
+	if first && len(owner.Calls) < 120 {
+		owner.Calls = append(owner.Calls, s.Call)
+	}
+	if first || len(w.sites) < maxSites {
+		w.sites = append(w.sites, s)
+	}
 }
 
 func countArgs(args *sitter.Node) int {
@@ -368,6 +392,8 @@ func (w *walker) pyOperandType(obj *sitter.Node, env typeEnv) string {
 	return ""
 }
 
+func lastDotted(s string) string { return s[strings.LastIndexByte(s, '.')+1:] }
+
 func (w *walker) pyCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, bool) {
 	if n.Type() != "call" {
 		return "", nil, false
@@ -392,6 +418,9 @@ func (w *walker) pyCallee(n *sitter.Node, env typeEnv) (string, *sitter.Node, bo
 			}
 		}
 		if t := w.pyOperandType(obj, env); t != "" {
+			if obj.Type() == "attribute" && !strings.HasPrefix(t, "@") && isTypeName(lastDotted(t)) {
+				return w.qualify(t, attr), args, false // module.Class.method(obj)
+			}
 			return w.qualify(t, attr), args, true
 		}
 		if obj != nil && obj.Type() == "identifier" && isTypeName(w.text(obj)) {
@@ -705,12 +734,31 @@ func (w *walker) goEnv(fn *sitter.Node, outer typeEnv) typeEnv {
 				continue
 			}
 			t := NormType(w.text(p.ChildByFieldName("type")))
+			elem := w.goElemType(p.ChildByFieldName("type"))
+			if p.Type() == "variadic_parameter_declaration" {
+				elem = t
+			}
 			for j := 0; j < int(p.NamedChildCount()); j++ {
 				if c := p.NamedChild(j); c.Type() == "identifier" {
 					env.set(w.text(c), t)
+					env.set(w.text(c)+elemOf, elem)
 				}
 			}
 		}
+	}
+	// declare types a new variable from its value, nil if that is not known
+	declare := func(l, r *sitter.Node) {
+		if l.Type() != "identifier" {
+			return
+		}
+		t, elem := "", ""
+		if r != nil {
+			t, elem = w.goExprType(r, env), w.goElemOf(r, env)
+		}
+		if t != "" || w.scan != "" {
+			env.set(w.text(l), t)
+		}
+		env.set(w.text(l)+elemOf, elem) // not that of a variable it shadows
 	}
 	addParams(fn.ChildByFieldName("receiver"))
 	addParams(fn.ChildByFieldName("parameters"))
@@ -723,7 +771,19 @@ func (w *walker) goEnv(fn *sitter.Node, outer typeEnv) typeEnv {
 			return
 		}
 		switch x.Type() {
-		case "short_var_declaration", "assignment_statement":
+		case "short_var_declaration":
+			left, right := x.ChildByFieldName("left"), x.ChildByFieldName("right")
+			if left == nil || right == nil {
+				break
+			}
+			for i := 0; i < int(left.NamedChildCount()); i++ {
+				var r *sitter.Node
+				if i == 0 || right.NamedChildCount() == left.NamedChildCount() { // or x, err := f()
+					r = right.NamedChild(i)
+				}
+				declare(left.NamedChild(i), r)
+			}
+		case "assignment_statement":
 			left, right := x.ChildByFieldName("left"), x.ChildByFieldName("right")
 			if left != nil && right != nil && right.NamedChildCount() > 0 {
 				if right.NamedChildCount() == left.NamedChildCount() {
@@ -741,14 +801,57 @@ func (w *walker) goEnv(fn *sitter.Node, outer typeEnv) typeEnv {
 					}
 				}
 			}
+		case "for_statement", "type_switch_statement", "communication_case":
+			vars := w.goScopeVars(x, env)
+			if vars == nil {
+				break
+			}
+			// the variables exist in this statement only and may shadow others
+			outer := typeEnv{}
+			for v, t := range vars {
+				if old, ok := env[v]; ok {
+					outer[v] = old
+				}
+				env[v] = t
+			}
+			for i := 0; i < int(x.NamedChildCount()); i++ {
+				visit(x.NamedChild(i))
+			}
+			for v, t := range vars {
+				if env[v] != t {
+					vars[v] = "" // redeclared with another type in the body
+				}
+				delete(env, v)
+			}
+			maps.Copy(env, outer)
+			if w.scopes == nil {
+				w.scopes = map[uint32]typeEnv{}
+			}
+			w.scopes[x.StartByte()] = vars
+			return
 		case "var_spec":
 			if t := x.ChildByFieldName("type"); t != nil {
-				nt := NormType(w.text(t))
+				nt, elem := NormType(w.text(t)), w.goElemType(t)
 				for j := 0; j < int(x.NamedChildCount()); j++ {
 					if c := x.NamedChild(j); c.Type() == "identifier" {
 						env.set(w.text(c), nt)
+						env.set(w.text(c)+elemOf, elem)
 					}
 				}
+				break
+			}
+			// var x = f()
+			value, n := x.ChildByFieldName("value"), 0
+			if value == nil {
+				break
+			}
+			for j := 0; j < int(x.NamedChildCount()); j++ {
+				c := x.NamedChild(j)
+				if c.Type() != "identifier" {
+					continue
+				}
+				declare(c, value.NamedChild(n)) // nil beyond the last value
+				n++
 			}
 		}
 		for i := 0; i < int(x.NamedChildCount()); i++ {
@@ -757,6 +860,129 @@ func (w *walker) goEnv(fn *sitter.Node, outer typeEnv) typeEnv {
 	}
 	visit(fn.ChildByFieldName("body"))
 	return env
+}
+
+// goScopes are the statements whose variables goScopeVars returns.
+var goScopes = map[string]bool{"for_statement": true, "type_switch_statement": true, "communication_case": true}
+
+// goSeesOuter reports whether child c of a statement is evaluated before the
+// variables that the statement declares exist.
+func goSeesOuter(x, c *sitter.Node) bool {
+	switch c.Type() {
+	case "range_clause", "receive_statement":
+		return true
+	case "type_case", "default_case":
+		return false
+	}
+	return x.Type() == "type_switch_statement"
+}
+
+// goScopeVars returns the variables that exist only in a range loop, a type
+// switch or a case of a select, nil if it declares none.
+func (w *walker) goScopeVars(x *sitter.Node, env typeEnv) typeEnv {
+	var left *sitter.Node
+	switch x.Type() {
+	case "for_statement":
+		return w.goLoopVars(x, env)
+	case "type_switch_statement":
+		left = x.ChildByFieldName("alias")
+	case "communication_case":
+		if r := x.ChildByFieldName("communication"); r != nil && r.Type() == "receive_statement" {
+			if left = r.ChildByFieldName("left"); left != nil {
+				if op := left.NextSibling(); op == nil || op.Type() != ":=" {
+					return nil // assigns to existing variables
+				}
+			}
+		}
+	}
+	if left == nil {
+		return nil
+	}
+	vars := typeEnv{}
+	for i := 0; i < int(left.NamedChildCount()); i++ {
+		if v := left.NamedChild(i); v.Type() == "identifier" && w.text(v) != "_" {
+			vars[w.text(v)], vars[w.text(v)+elemOf] = "", ""
+		}
+	}
+	return vars
+}
+
+// goLoopVars returns the variables that "for k, v := range xs" declares, nil
+// for other loops. A type that is not known is "".
+func (w *walker) goLoopVars(loop *sitter.Node, env typeEnv) typeEnv {
+	for i := 0; i < int(loop.NamedChildCount()); i++ {
+		c := loop.NamedChild(i)
+		left := c.ChildByFieldName("left")
+		if c.Type() != "range_clause" || left == nil {
+			continue
+		}
+		if op := left.NextSibling(); op == nil || op.Type() != ":=" {
+			return nil // assigns to existing variables
+		}
+		vars := typeEnv{}
+		for j := 0; j < int(left.NamedChildCount()); j++ {
+			v := left.NamedChild(j)
+			if v.Type() != "identifier" || w.text(v) == "_" {
+				continue
+			}
+			t := ""
+			if r := c.ChildByFieldName("right"); j == 1 && r != nil {
+				t = w.goElemOf(r, env)
+			}
+			vars[w.text(v)], vars[w.text(v)+elemOf] = t, ""
+		}
+		return vars
+	}
+	return nil
+}
+
+// elemOf marks the entry of a typeEnv that holds the element type of a slice,
+// array or map variable.
+const elemOf = "[]"
+
+// goElemType returns the type of the values that ranging over a value of a
+// slice, array or map type yields, "" for other types.
+func (w *walker) goElemType(t *sitter.Node) string {
+	if t == nil {
+		return ""
+	}
+	switch t.Type() {
+	case "slice_type", "array_type":
+		return NormType(w.text(t.ChildByFieldName("element")))
+	case "map_type":
+		return NormType(w.text(t.ChildByFieldName("value")))
+	}
+	return ""
+}
+
+// goElemOf is goElemType for the type of an expression.
+func (w *walker) goElemOf(e *sitter.Node, env typeEnv) string {
+	switch e.Type() {
+	case "identifier":
+		return env[w.text(e)+elemOf]
+	case "composite_literal":
+		return w.goElemType(e.ChildByFieldName("type"))
+	case "slice_expression":
+		if op := e.ChildByFieldName("operand"); op != nil {
+			return w.goElemOf(op, env)
+		}
+	case "parenthesized_expression":
+		if e.NamedChildCount() > 0 {
+			return w.goElemOf(e.NamedChild(0), env)
+		}
+	case "call_expression":
+		f, args := e.ChildByFieldName("function"), e.ChildByFieldName("arguments")
+		if f == nil || args == nil || f.Type() != "identifier" || args.NamedChildCount() == 0 {
+			break
+		}
+		switch w.text(f) {
+		case "make":
+			return w.goElemType(args.NamedChild(0))
+		case "append":
+			return w.goElemOf(args.NamedChild(0), env)
+		}
+	}
+	return ""
 }
 
 func (w *walker) goExprType(e *sitter.Node, env typeEnv) string {
@@ -858,11 +1084,7 @@ func (w *walker) tokenTreeCalls(owner *model.Node, tt *sitter.Node, env typeEnv,
 		if call == "" {
 			return
 		}
-		if !seen[call] && len(owner.Calls) < 120 {
-			seen[call] = true
-			owner.Calls = append(owner.Calls, call)
-		}
-		w.sites = append(w.sites, CallSite{Src: owner.ID, Call: call, Line: line + strings.Count(txt[:off], "\n"), NArgs: -1, Recv: recv})
+		w.addCall(owner, seen, CallSite{Src: owner.ID, Call: call, Line: line + strings.Count(txt[:off], "\n"), Pos: -1, NArgs: -1, Recv: recv})
 	}
 	for _, m := range ttMethod.FindAllStringSubmatchIndex(txt, -1) {
 		name := txt[m[4]:m[5]]

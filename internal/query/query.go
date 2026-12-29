@@ -8,17 +8,23 @@ package query
 
 import (
 	"bufio"
+	"cmp"
+	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/astartes/astartes/internal/embed"
 	"github.com/astartes/astartes/internal/indexer"
+	"github.com/astartes/astartes/internal/lsp"
 	"github.com/astartes/astartes/internal/model"
 	"github.com/astartes/astartes/internal/parser"
 	"github.com/astartes/astartes/internal/patterns"
@@ -35,6 +41,9 @@ type Engine struct {
 
 	rootOnce sync.Once
 	rootPkg  string // Go package name of the repository root
+
+	servers *lsp.Manager // nil if not used
+	lspWait time.Duration
 }
 
 // New creates an engine.
@@ -118,14 +127,18 @@ func (e *Engine) resolve(target string) ([]*model.Node, error) {
 			}
 		}
 	}
-	// path#name with a slightly different qualifier
+	// path#name with a slightly different qualifier: another symbol of that
+	// file may be meant, but none elsewhere, or a refactoring would change it
+	file, most := "", 20
 	if i := strings.Index(t, "#"); i > 0 {
-		t = t[i+1:]
+		file, t, most = t[:i], t[i+1:], 1000
 	}
-	ns, err := e.st.FindByName(t, false, 20)
+	elsewhere := func(n *model.Node) bool { return file != "" && n.Path != file }
+	ns, err := e.st.FindByName(t, false, most)
 	if err != nil {
 		return nil, err
 	}
+	ns = slices.DeleteFunc(ns, elsewhere)
 	// exact-case matches win over case-insensitive ones
 	var exact []*model.Node
 	for _, n := range ns {
@@ -138,14 +151,22 @@ func (e *Engine) resolve(target string) ([]*model.Node, error) {
 	}
 	if pkg, name, ok := strings.Cut(t, "."); ok && len(ns) == 0 {
 		// Go package: pkg.Func, pkg.Type.Method
-		all, _ := e.st.FindByName(name, false, 20)
+		all, _ := e.st.FindByName(name, false, 1000)
 		for _, n := range all {
 			if n.Lang == "go" && n.QualName == name && e.goPackage(n) == pkg {
 				ns = append(ns, n)
 			}
 		}
 	}
-	return preferDefinitions(ns), nil
+	if qual, name := parser.SplitCall(t); qual != "" && len(ns) == 0 {
+		// Python and Rust modules: module.func, module::func
+		for _, n := range e.symbolsNamed([]string{name}) {
+			if (n.Lang == "python" || n.Lang == "rust") && !slices.Contains([]string{"crate", "super", "self"}, lastSeg(qual)) && e.scopeNames(n)[lastSeg(qual)] {
+				ns = append(ns, n)
+			}
+		}
+	}
+	return preferDefinitions(slices.DeleteFunc(ns, elsewhere)), nil
 }
 
 func (e *Engine) symbolAt(p string, ln int) *model.Node {
@@ -265,13 +286,20 @@ func capNodes(ns []*model.Node, n int) []*model.Node {
 	return ns
 }
 
-// hubs lists the most frequently called symbols defined in the repo.
+// hubs lists the symbols of the repo with the most call sites. A call through
+// a receiver of unknown type, like err.Error(), can mean any method of that
+// name: such calls do not count, they are only mentioned.
 func (e *Engine) hubs(n int) []string {
-	counts, _ := e.st.CallCountsQual(400)
-	var names []string
+	counts, _ := e.st.CallCounts(400)
+	forms := map[string][]store.CallCount{}
+	total := map[string]int{}
 	for _, c := range counts {
-		names = append(names, c.Name)
+		forms[c.Callee] = append(forms[c.Callee], c)
+		total[c.Callee] += c.Count
 	}
+	names := slices.SortedFunc(maps.Keys(forms), func(a, b string) int {
+		return cmp.Or(total[b]-total[a], strings.Compare(a, b))
+	})
 	syms, _ := e.st.SymbolsByNames(names)
 	byName := map[string][]*model.Node{}
 	for _, s := range syms {
@@ -279,37 +307,64 @@ func (e *Engine) hubs(n int) []string {
 			byName[s.Name] = append(byName[s.Name], s)
 		}
 	}
-	agg := map[string]int{}
-	var order []string
-	for _, c := range counts {
-		var match []*model.Node
-		for _, s := range byName[c.Name] {
-			if e.qualMatch(c.Qual, s) {
+	type hub struct {
+		label string
+		node  *model.Node
+		count int
+	}
+	hubs := map[string]*hub{}
+	var order []*hub
+	unknown := map[string]int{}
+	shape := e.callShape()
+	for _, name := range names {
+		// no symbol has more call sites than its name, so the rest cannot get in
+		if len(order) >= n && order[n-1].count > total[name] {
+			break
+		}
+		member := map[string]bool{}
+		for _, s := range byName[name] {
+			member[s.ID] = e.isMember(s)
+		}
+		for _, c := range forms[name] {
+			var match []*model.Node
+			for _, s := range byName[name] {
+				if langGroup(s.Lang) != langGroup(c.Lang) || !shape.reaches(c.CallSite, s, member[s.ID]) || !e.qualMatch(c.Qual, s) {
+					continue
+				}
+				// a Go function is only reached through a receiver that is its package
+				if c.Recv && !e.knownReceiver(c.Qual, s.Lang) && (s.Lang != "go" || member[s.ID]) {
+					unknown[s.ID] += c.Count
+					continue
+				}
 				match = append(match, s)
 			}
+			if len(match) == 0 {
+				continue
+			}
+			label := match[0].ID
+			if len(match) > 1 {
+				label = name + " (" + itoa(len(match)) + " same-named, e.g. " + label + ")"
+			}
+			if hubs[label] == nil {
+				hubs[label] = &hub{label: label, node: match[0]}
+				order = append(order, hubs[label])
+			}
+			hubs[label].count += c.Count
 		}
-		if len(match) == 0 {
-			continue
-		}
-		key := match[0].ID
-		if len(match) > 1 {
-			key = c.Name + " (" + itoa(len(match)) + " same-named, e.g. " + match[0].ID + ")"
-		}
-		if _, ok := agg[key]; !ok {
-			order = append(order, key)
-		}
-		agg[key] += c.Count
+		slices.SortFunc(order, func(a, b *hub) int {
+			return cmp.Or(b.count-a.count, strings.Compare(a.label, b.label))
+		})
 	}
-	sort.SliceStable(order, func(i, j int) bool { return agg[order[i]] > agg[order[j]] })
 	var out []string
-	for _, k := range order {
-		if agg[k] < 2 {
+	for _, h := range order[:min(n, len(order))] {
+		if h.count < 2 {
 			break
 		}
-		out = append(out, "×"+itoa(agg[k])+" "+k)
-		if len(out) >= n {
-			break
+		l := "×" + itoa(h.count) + " " + h.label
+		if u := unknown[h.node.ID]; u > 0 {
+			l += " (+" + itoa(u) + " on receivers of unknown type)"
 		}
+		out = append(out, l)
 	}
 	return out
 }
@@ -509,7 +564,7 @@ func (e *Engine) FindSymbol(name string, fuzzy bool, o SearchOptions) string {
 	}
 	var out []string
 	for _, n := range ns {
-		if len(o.Kinds) > 0 && !has(o.Kinds, string(n.Kind)) || !strings.HasPrefix(n.Path, o.Path) || o.Lang != "" && n.Lang != o.Lang {
+		if len(o.Kinds) > 0 && !slices.Contains(o.Kinds, string(n.Kind)) || !strings.HasPrefix(n.Path, o.Path) || o.Lang != "" && n.Lang != o.Lang {
 			continue
 		}
 		out = append(out, line(n, true))
@@ -528,7 +583,7 @@ func (e *Engine) FindSymbol(name string, fuzzy bool, o SearchOptions) string {
 // Describe explains one symbol: what it is, where it lives, what it calls,
 // who calls it, its type relations and detected patterns. Optionally
 // includes the source.
-func (e *Engine) Describe(target string, withSource bool) string {
+func (e *Engine) Describe(ctx context.Context, target string, withSource bool) string {
 	n, msg := e.one(target)
 	if n == nil {
 		return msg
@@ -635,11 +690,12 @@ func (e *Engine) Describe(target string, withSource bool) string {
 			b.WriteString("overrides/implements: " + ov + "\n")
 		}
 	}
+	q := e.lookup(ctx)
 	if len(n.Calls) > 0 {
-		b.WriteString("calls: " + e.renderCallees(n) + "\n")
+		b.WriteString("calls: " + e.renderCallees(q, n) + "\n")
 	}
 	if n.Kind.IsCallable() || n.Kind == model.KindDeclaration || n.Kind == model.KindMacro {
-		callers := e.callers([]*model.Node{n}, 40)
+		callers := e.callers(q, []*model.Node{n}, 40)
 		var l []string
 		for _, c := range callers {
 			if c.ID == n.ID {
@@ -648,7 +704,7 @@ func (e *Engine) Describe(target string, withSource bool) string {
 			l = append(l, c.ID+" "+lines(c))
 		}
 		if len(l) > 0 {
-			b.WriteString("called by (name-based): " + trim(strings.Join(l, ", "), 1200) + "\n")
+			b.WriteString("called by" + e.callersBy(q, n.Lang) + ": " + trim(strings.Join(l, ", "), 1200) + "\n")
 		} else {
 			b.WriteString("called by: (no callers found in index)\n")
 		}
@@ -710,8 +766,8 @@ func (e *Engine) overrides(n *model.Node) string {
 }
 
 // renderCallees resolves call names to indexed symbols.
-func (e *Engine) renderCallees(n *model.Node) string {
-	res := e.resolveCalls(n, n.Calls)
+func (e *Engine) renderCallees(q *lookup, n *model.Node) string {
+	res := e.callees(q, n)
 	var internal, external []string
 	for _, c := range n.Calls {
 		r := res[c]
@@ -737,7 +793,7 @@ func (e *Engine) renderCallees(n *model.Node) string {
 // ---- CallGraph ----
 
 // CallGraph walks callers or callees up to depth levels.
-func (e *Engine) CallGraph(target, direction string, depth int) string {
+func (e *Engine) CallGraph(ctx context.Context, target, direction string, depth int) string {
 	n, msg := e.one(target)
 	if n == nil {
 		return msg
@@ -748,24 +804,26 @@ func (e *Engine) CallGraph(target, direction string, depth int) string {
 	depth = min(depth, 5)
 	var b strings.Builder
 	b.WriteString(line(n, true) + "\n")
+	q := e.lookup(ctx)
 	if direction == "" || direction == "callees" || direction == "both" {
 		b.WriteString("callees:\n")
 		seen := map[string]bool{n.ID: true}
-		e.walkCallees(&b, n, depth, "  ", seen)
+		e.walkCallees(q, &b, n, depth, "  ", seen)
 	}
 	if direction == "callers" || direction == "both" || direction == "" {
-		b.WriteString("callers (name-based):\n")
 		seen := map[string]bool{n.ID: true}
-		e.walkCallers(&b, n, depth, "  ", seen)
+		var callers strings.Builder
+		e.walkCallers(q, &callers, n, depth, "  ", seen)
+		b.WriteString("callers" + e.callersBy(q, n.Lang) + ":\n" + callers.String())
 	}
 	return b.String()
 }
 
-func (e *Engine) walkCallees(b *strings.Builder, n *model.Node, depth int, indent string, seen map[string]bool) {
+func (e *Engine) walkCallees(q *lookup, b *strings.Builder, n *model.Node, depth int, indent string, seen map[string]bool) {
 	if depth == 0 || len(n.Calls) == 0 {
 		return
 	}
-	res := e.resolveCalls(n, n.Calls)
+	res := e.callees(q, n)
 	var ext []string
 	for _, c := range n.Calls {
 		r := res[c]
@@ -784,25 +842,25 @@ func (e *Engine) walkCallees(b *strings.Builder, n *model.Node, depth int, inden
 			sum = " — " + trim(t.Summary, 100)
 		}
 		fmt.Fprintf(b, "%s%s %s%s\n", indent, t.ID, lines(t), sum)
-		e.walkCallees(b, t, depth-1, indent+"  ", seen)
+		e.walkCallees(q, b, t, depth-1, indent+"  ", seen)
 	}
 	if len(ext) > 0 {
 		fmt.Fprintf(b, "%sexternal: %s\n", indent, trim(strings.Join(ext, ", "), 300))
 	}
 }
 
-func (e *Engine) walkCallers(b *strings.Builder, n *model.Node, depth int, indent string, seen map[string]bool) {
+func (e *Engine) walkCallers(q *lookup, b *strings.Builder, n *model.Node, depth int, indent string, seen map[string]bool) {
 	if depth == 0 {
 		return
 	}
-	callers := e.callers([]*model.Node{n}, 50)
+	callers := e.callers(q, []*model.Node{n}, 50)
 	for _, c := range callers {
 		if seen[c.ID] {
 			continue
 		}
 		seen[c.ID] = true
 		fmt.Fprintf(b, "%s%s %s\n", indent, c.ID, lines(c))
-		e.walkCallers(b, c, depth-1, indent+"  ", seen)
+		e.walkCallers(q, b, c, depth-1, indent+"  ", seen)
 	}
 }
 
@@ -1273,6 +1331,6 @@ func (e *Engine) Status() string {
 		langs = append(langs, fmt.Sprintf("%s %d", k, v))
 	}
 	sort.Strings(langs)
-	return fmt.Sprintf("root: %s\nfiles: %d (%s)\nnodes: %d (%s)\nvectors: %d, embedder: %s\nlast tree build: %s\n",
-		e.ix.Root(), st.Files, strings.Join(langs, ", "), st.Nodes, strings.Join(kinds, ", "), st.Vectors, e.emb.Name(), e.st.Meta("tree"))
+	return fmt.Sprintf("root: %s\nfiles: %d (%s)\nnodes: %d (%s)\nvectors: %d, embedder: %s\n%slast tree build: %s\n",
+		e.ix.Root(), st.Files, strings.Join(langs, ", "), st.Nodes, strings.Join(kinds, ", "), st.Vectors, e.emb.Name(), e.lspStatus(st.ByLang), e.st.Meta("tree"))
 }

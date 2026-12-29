@@ -59,7 +59,7 @@ CREATE INDEX IF NOT EXISTS imports_target ON imports(target);
 CREATE TABLE IF NOT EXISTS patterns(node_id TEXT, pattern TEXT);
 CREATE INDEX IF NOT EXISTS patterns_node ON patterns(node_id);
 CREATE INDEX IF NOT EXISTS patterns_pattern ON patterns(pattern);
-CREATE TABLE IF NOT EXISTS callsites(src TEXT, path TEXT, line INTEGER, callee TEXT, qual TEXT, nargs INTEGER, recv INTEGER);
+CREATE TABLE IF NOT EXISTS callsites(src TEXT, path TEXT, line INTEGER, pos INTEGER, callee TEXT, qual TEXT, nargs INTEGER, recv INTEGER);
 CREATE INDEX IF NOT EXISTS callsites_callee ON callsites(callee);
 CREATE INDEX IF NOT EXISTS callsites_path ON callsites(path);
 CREATE TABLE IF NOT EXISTS refs(path TEXT, name TEXT, count INTEGER, lines TEXT);
@@ -188,6 +188,7 @@ type FileUpdate struct {
 type SiteInfo struct {
 	Src, Call   string
 	Line, NArgs int
+	Pos         int // byte offset of the argument list, -1 if there is none
 	Recv        bool
 }
 
@@ -234,8 +235,8 @@ func (s *Store) ReplaceFiles(ups []FileUpdate) error {
 		}
 		for _, c := range u.Sites {
 			qual, name := parser.SplitCall(c.Call)
-			if _, err := tx.Exec(`INSERT INTO callsites(src,path,line,callee,qual,nargs,recv) VALUES(?,?,?,?,?,?,?)`,
-				c.Src, u.File.Path, c.Line, name, qual, c.NArgs, c.Recv); err != nil {
+			if _, err := tx.Exec(`INSERT INTO callsites(src,path,line,pos,callee,qual,nargs,recv) VALUES(?,?,?,?,?,?,?,?)`,
+				c.Src, u.File.Path, c.Line, c.Pos, name, qual, c.NArgs, c.Recv); err != nil {
 				return err
 			}
 		}
@@ -294,8 +295,9 @@ func (s *Store) DeleteFiles(paths []string) error {
 	return nil
 }
 
-// ReplaceTree replaces all repo/dir nodes.
-func (s *Store) ReplaceTree(nodes []*model.Node, vecs map[string][]float32, terms map[string]string) error {
+// ReplaceTree replaces the repo/dir nodes, or only the given ones if only is
+// not nil.
+func (s *Store) ReplaceTree(nodes []*model.Node, vecs map[string][]float32, terms map[string]string, only map[string]bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -309,7 +311,9 @@ func (s *Store) ReplaceTree(nodes []*model.Node, vecs map[string][]float32, term
 	for rows.Next() {
 		var id string
 		rows.Scan(&id)
-		old = append(old, id)
+		if only == nil || only[id] {
+			old = append(old, id)
+		}
 	}
 	rows.Close()
 	for _, id := range old {
@@ -318,6 +322,9 @@ func (s *Store) ReplaceTree(nodes []*model.Node, vecs map[string][]float32, term
 		}
 	}
 	for i, n := range nodes {
+		if only != nil && !only[n.ID] {
+			continue
+		}
 		if err := insertNodeTx(tx, n, i, vecs[n.ID], terms[n.ID]); err != nil {
 			return err
 		}
@@ -363,10 +370,16 @@ func deleteFileTx(tx *sql.Tx, path string) ([]string, error) {
 	return ids, nil
 }
 
+// deleteFTS removes the text of a node. An fts5 table can only be searched by
+// rowid (or text) without reading all of it, so its rows share the rowid of
+// their node.
+const deleteFTS = `DELETE FROM fts WHERE rowid=(SELECT rowid FROM nodes WHERE id=?)`
+
 func deleteNodeTx(tx *sql.Tx, id string) error {
 	for _, q := range []string{
+		deleteFTS, // needs the node
 		`DELETE FROM nodes WHERE id=?`, `DELETE FROM calls WHERE src=?`, `DELETE FROM bases WHERE node_id=?`,
-		`DELETE FROM patterns WHERE node_id=?`, `DELETE FROM vectors WHERE node_id=?`, `DELETE FROM fts WHERE id=?`,
+		`DELETE FROM patterns WHERE node_id=?`, `DELETE FROM vectors WHERE node_id=?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
@@ -386,6 +399,9 @@ type nodeData struct {
 
 func insertNodeTx(tx *sql.Tx, n *model.Node, ord int, vec []float32, terms string) error {
 	data, _ := json.Marshal(nodeData{n.Modifiers, n.Attrs, n.Bases, n.Calls, n.Imports, n.Patterns})
+	if _, err := tx.Exec(deleteFTS, n.ID); err != nil { // of a node that is replaced below
+		return err
+	}
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO nodes(id,parent_id,ord,kind,name,qual_name,lang,path,start_line,end_line,signature,doc,summary,complexity,hash,data)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		n.ID, n.ParentID, ord, string(n.Kind), n.Name, n.QualName, n.Lang, n.Path, n.StartLine, n.EndLine,
@@ -425,7 +441,7 @@ func insertNodeTx(tx *sql.Tx, n *model.Node, ord int, vec []float32, terms strin
 		}
 	}
 	if terms != "" {
-		if _, err := tx.Exec(`INSERT INTO fts(id,terms) VALUES(?,?)`, n.ID, terms); err != nil {
+		if _, err := tx.Exec(`INSERT INTO fts(rowid,id,terms) SELECT rowid,id,? FROM nodes WHERE id=?`, terms, n.ID); err != nil {
 			return err
 		}
 	}
@@ -932,7 +948,8 @@ func (s *Store) AllFiles() ([]*model.Node, error) { return s.AllOfKinds(model.Ki
 
 // CallSite is one recorded call.
 type CallSite struct {
-	Src, Callee, Qual string
+	Src, Path, Callee, Qual string
+	Recv                    bool // called through a receiver (obj.m())
 }
 
 // CallSites returns the calls to any of the given short names.
@@ -945,13 +962,13 @@ func (s *Store) CallSites(names []string) ([]CallSite, error) {
 		for i, n := range chunk {
 			args[i] = n
 		}
-		rows, err := s.db.Query(`SELECT src, callee, COALESCE(qual,'') FROM calls WHERE callee IN (`+ph+`)`, args...)
+		rows, err := s.db.Query(`SELECT DISTINCT src, path, callee, COALESCE(qual,''), recv FROM callsites WHERE callee IN (`+ph+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var c CallSite
-			rows.Scan(&c.Src, &c.Callee, &c.Qual)
+			rows.Scan(&c.Src, &c.Path, &c.Callee, &c.Qual, &c.Recv)
 			out = append(out, c)
 		}
 		rows.Close()
@@ -959,24 +976,33 @@ func (s *Store) CallSites(names []string) ([]CallSite, error) {
 	return out, nil
 }
 
-// QualCount is a call target with its call count.
-type QualCount struct {
-	Qual, Name string
-	Count      int
+// CallCount is a form of call with its number of call sites in one file.
+type CallCount struct {
+	CallSite // without Src
+	Lang     string
+	Count    int
 }
 
-// CallCountsQual counts calls per (qualifier, name).
-func (s *Store) CallCountsQual(limit int) ([]QualCount, error) {
-	rows, err := s.db.Query(`SELECT COALESCE(qual,''), callee, COUNT(*) c FROM calls GROUP BY qual, callee ORDER BY c DESC LIMIT ?`, limit)
+// CallCounts counts the call sites of the limit most called names that a
+// function, method or macro of the index has.
+func (s *Store) CallCounts(limit int) ([]CallCount, error) {
+	rows, err := s.db.Query(`SELECT c.callee, COALESCE(c.qual,''), c.recv, c.path, f.lang, COUNT(*)
+		FROM callsites c JOIN nodes f ON f.id='file:'||c.path
+		WHERE c.callee IN (SELECT callee FROM callsites
+			WHERE callee IN (SELECT name FROM nodes WHERE kind IN ('function','method','macro'))
+			GROUP BY callee ORDER BY COUNT(*) DESC, callee LIMIT ?)
+		GROUP BY 1, 2, 3, 4`, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []QualCount
+	var out []CallCount
 	for rows.Next() {
-		var q QualCount
-		rows.Scan(&q.Qual, &q.Name, &q.Count)
-		out = append(out, q)
+		var c CallCount
+		if err := rows.Scan(&c.Callee, &c.Qual, &c.Recv, &c.Path, &c.Lang, &c.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
 	}
 	return out, rows.Err()
 }
@@ -996,11 +1022,12 @@ func (s *Store) GoMethods(typeName, dir string) ([]*model.Node, error) {
 type Site struct {
 	Src, Path, Callee, Qual string
 	Line, NArgs             int
+	Pos                     int // byte offset of the argument list, -1 if there is none
 	Recv                    bool
 }
 
 func (s *Store) sites(where string, args ...any) ([]Site, error) {
-	rows, err := s.db.Query(`SELECT src, path, line, callee, COALESCE(qual,''), nargs, recv FROM callsites WHERE `+where, args...)
+	rows, err := s.db.Query(`SELECT src, path, line, pos, callee, COALESCE(qual,''), nargs, recv FROM callsites WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1008,7 +1035,7 @@ func (s *Store) sites(where string, args ...any) ([]Site, error) {
 	var out []Site
 	for rows.Next() {
 		var c Site
-		rows.Scan(&c.Src, &c.Path, &c.Line, &c.Callee, &c.Qual, &c.NArgs, &c.Recv)
+		rows.Scan(&c.Src, &c.Path, &c.Line, &c.Pos, &c.Callee, &c.Qual, &c.NArgs, &c.Recv)
 		out = append(out, c)
 	}
 	return out, rows.Err()

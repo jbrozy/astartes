@@ -8,13 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/astartes/astartes/internal/lsp"
 	"github.com/astartes/astartes/internal/model"
 	"github.com/astartes/astartes/internal/parser"
 )
@@ -82,6 +82,7 @@ type refactoring struct {
 	in      map[string]bool // ids of family, plus constructors when a type is renamed
 	others  []*model.Node   // unrelated symbols with the same name
 	linked  []*model.Node   // methods of other types that implement a common interface
+	only    map[string]bool // files that contain the name, nil if not known
 	files   []*refFile
 	byPath  map[string]*refFile
 	paths   []string        // all indexed files of the language
@@ -89,6 +90,9 @@ type refactoring struct {
 	ifaces  []*iface        // Go interfaces that declare a method with this name
 	crates  map[string]bool // Rust: directories with a lib.rs or main.rs
 	notes   []string
+	defs    map[*parser.Occurrence][]lsp.Location // answers of the language server
+	server  string                                // its name, "" if it answered nothing
+	problem string                                // why it did not answer everything
 
 	isType, isMacro, isMethod, nested, local bool
 }
@@ -109,6 +113,7 @@ func (e *Engine) Refactor(ctx context.Context, sess *Session, target string, o R
 	if msg := r.checkNewName(ctx); msg != "" {
 		return msg
 	}
+	r.consult(ctx, nil)
 	sites, texts := r.judge(ctx)
 	r.addNotes()
 	return r.run(ctx, sess, sites, texts)
@@ -143,13 +148,14 @@ func (e *Engine) isMember(n *model.Node) bool {
 	if n.Lang == "go" {
 		return n.Kind == model.KindMethod
 	}
-	// out-of-line C++ definition: Type::name, but ns::name is a function
+	// out-of-line C++ definition: Type::name, but ns::name is a function. The
+	// class may be missing in the index, e.g. in a generated header.
 	for _, t := range e.symbolsNamed([]string{owner(n)}) {
 		if langGroup(t.Lang) == "c" && t.Kind.IsType() {
 			return true
 		}
 	}
-	return false
+	return n.Kind == model.KindMethod && langGroup(n.Lang) == "c" && !e.isNamespace(owner(n))
 }
 
 // fileLocal reports whether a C/C++ symbol is invisible to other files.
@@ -169,7 +175,7 @@ func (e *Engine) fileLocal(n *model.Node) bool {
 		}
 		return true
 	}
-	return has(n.Modifiers, "static") && !e.isMember(n)
+	return slices.Contains(n.Modifiers, "static") && !e.isMember(n)
 }
 
 // sameSymbol reports whether two nodes declare or define the same thing.
@@ -240,7 +246,7 @@ func (e *Engine) familyOf(n *model.Node) []*model.Node {
 			return false
 		}
 		x, y := owner(a), owner(b)
-		return has(e.allBases(x), y) && e.meansOwner(a, b) || has(e.allBases(y), x) && e.meansOwner(b, a)
+		return slices.Contains(e.allBases(x), y) && e.meansOwner(a, b) || slices.Contains(e.allBases(y), x) && e.meansOwner(b, a)
 	}
 	for i := 0; i < len(fam); i++ {
 		for _, s := range same {
@@ -354,25 +360,10 @@ func (r *refactoring) find(target string) string {
 		_, msg := e.one(target)
 		return msg
 	}
-	t := ns[0]
-	for _, n := range ns { // a type before its constructors
-		if n.Kind.IsType() && owner(t) == n.Name {
-			t = n
-		}
-	}
-	if !t.Kind.IsSymbol() || t.Kind == model.KindNamespace || t.Kind == model.KindImpl {
-		return fmt.Sprintf("error: %s is a %s; only functions, methods, types and macros can be refactored", t.ID, t.Kind)
-	}
-	r.target, r.name, r.lang = t, nameToken(t), t.Lang
-	r.family = e.familyOf(t)
-	for _, n := range r.family {
-		r.in[n.ID] = true
-	}
-	var rest []*model.Node
-	for _, n := range ns {
-		if !r.in[n.ID] && !(t.Kind.IsType() && owner(n) == t.Name && n.Name == t.Name) {
-			rest = append(rest, n)
-		}
+	rest := r.aim(ns)
+	t := r.target
+	if t == nil {
+		return fmt.Sprintf("error: %s is a %s; only functions, methods, types and macros can be refactored", ns[0].ID, ns[0].Kind)
 	}
 	if len(rest) > 0 {
 		var b strings.Builder
@@ -382,26 +373,52 @@ func (r *refactoring) find(target string) string {
 		}
 		return b.String()
 	}
+	if msg := r.unsupported(); msg != "" {
+		return "nothing changed: " + msg
+	}
+	return ""
+}
+
+// aim makes one of ns the target and collects its family and its namesakes.
+// It returns the symbols of ns that are not part of the family. The target
+// stays nil if ns are not symbols with uses, but files or namespaces.
+func (r *refactoring) aim(ns []*model.Node) (rest []*model.Node) {
+	e, t := r.e, ns[0]
+	for _, n := range ns { // a type before its constructors
+		if n.Kind.IsType() && owner(t) == n.Name {
+			t = n
+		}
+	}
+	if !t.Kind.IsSymbol() || t.Kind == model.KindNamespace || t.Kind == model.KindImpl {
+		return nil
+	}
+	r.target, r.name, r.lang = t, nameToken(t), t.Lang
+	r.family = e.familyOf(t)
+	for _, n := range r.family {
+		r.in[n.ID] = true
+	}
+	for _, n := range ns {
+		if !r.in[n.ID] && !(t.Kind.IsType() && owner(n) == t.Name && n.Name == t.Name) {
+			rest = append(rest, n)
+		}
+	}
 	r.isType, r.isMacro, r.isMethod = t.Kind.IsType(), t.Kind == model.KindMacro, e.isMember(t)
 	r.local = e.fileLocal(t)
 	if p, _ := e.st.Get(t.ParentID); p != nil && p.Kind.IsCallable() {
 		r.nested = true
 	}
-	if msg := r.unsupported(); msg != "" {
-		return "nothing changed: " + msg
-	}
 	for _, n := range e.symbolsNamed([]string{t.Name, r.name, r.name + "!", "~" + r.name}) {
 		if r.in[n.ID] || langGroup(n.Lang) != langGroup(r.lang) {
 			continue
 		}
-		if r.isType && owner(n) == r.name && (has(n.Modifiers, "constructor") || has(n.Modifiers, "destructor")) &&
+		if r.isType && owner(n) == r.name && (slices.Contains(n.Modifiers, "constructor") || slices.Contains(n.Modifiers, "destructor")) &&
 			slices.ContainsFunc(r.family, func(t *model.Node) bool { return e.isOwner(t, n) }) {
 			r.in[n.ID] = true
 			continue
 		}
 		r.others = append(r.others, n)
 	}
-	return ""
+	return rest
 }
 
 var goTest = regexp.MustCompile(`^func (Test|Benchmark|Fuzz|Example)\w*\((\w+ \*testing\.[TBF])?\)`)
@@ -423,7 +440,7 @@ func (r *refactoring) unsupported() string {
 	if r.lang == "python" && strings.HasPrefix(r.name, "__") && strings.HasSuffix(r.name, "__") {
 		return t.ID + " is a special method that Python calls itself"
 	}
-	if has(t.Modifiers, "constructor") {
+	if slices.Contains(t.Modifiers, "constructor") {
 		return t.ID + " is a constructor; rename the type instead"
 	}
 	if r.opt.Args != nil && r.isType {
@@ -444,10 +461,10 @@ func (r *refactoring) unsupported() string {
 				return fmt.Sprintf("%s implements %s, which is defined outside this repository", n.ID, tr)
 			}
 		}
-		if n.Lang == "cpp" && has(n.Modifiers, "override") {
+		if n.Lang == "cpp" && slices.Contains(n.Modifiers, "override") {
 			found := false
 			for _, m := range r.family {
-				found = found || has(e.allBases(owner(n)), owner(m))
+				found = found || slices.Contains(e.allBases(owner(n)), owner(m))
 			}
 			if !found {
 				return n.ID + " overrides a method of a class outside this repository"
@@ -475,32 +492,62 @@ func (r *refactoring) unsupported() string {
 
 // ---- files ----
 
+// scanned holds the parsed files that contain a name. Judges of several
+// symbols with this name can share it.
+type scanned struct {
+	files  []*refFile
+	byPath map[string]*refFile
+	paths  []string // all indexed files of the language
+}
+
 func (r *refactoring) load(ctx context.Context) error {
-	files, err := r.e.st.AllFiles()
+	sc, err := r.scan(ctx)
 	if err != nil {
 		return err
 	}
+	r.use(sc)
+	return nil
+}
+
+func (r *refactoring) scan(ctx context.Context) (*scanned, error) {
+	files, err := r.e.st.AllFiles()
+	if err != nil {
+		return nil, err
+	}
+	sc := &scanned{byPath: map[string]*refFile{}}
 	word := []byte(r.name)
 	for _, n := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if langGroup(n.Lang) != langGroup(r.lang) {
 			continue
 		}
-		r.paths = append(r.paths, n.Path)
+		sc.paths = append(sc.paths, n.Path)
+		if r.only != nil && !r.only[n.Path] {
+			continue
+		}
 		src, err := os.ReadFile(r.abs(n.Path))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !bytes.Contains(src, word) {
 			continue
 		}
 		f := &refFile{path: n.Path, src: src}
 		if f.scan, err = r.p.Scan(ctx, parser.Lang(n.Lang), n.Path, src, r.name); err != nil {
-			return fmt.Errorf("%s: %w", n.Path, err)
+			return nil, fmt.Errorf("%s: %w", n.Path, err)
 		}
-		r.files = append(r.files, f)
-		r.byPath[n.Path] = f
+		sc.files = append(sc.files, f)
+		sc.byPath[n.Path] = f
 	}
-	sort.Slice(r.files, func(i, j int) bool { return r.files[i].path < r.files[j].path })
+	sort.Slice(sc.files, func(i, j int) bool { return sc.files[i].path < sc.files[j].path })
+	return sc, nil
+}
+
+// use takes the scanned files and derives what they say about the target.
+func (r *refactoring) use(sc *scanned) {
+	r.files, r.byPath, r.paths = sc.files, sc.byPath, sc.paths
 	for _, f := range r.files {
 		for i := range f.scan.Occurrences {
 			o := &f.scan.Occurrences[i]
@@ -537,7 +584,6 @@ func (r *refactoring) load(ctx context.Context) error {
 		}
 		r.others = rest
 	}
-	return nil
 }
 
 var ifaceMethod = regexp.MustCompile(`(?:[{;]|\n)\s*([A-Za-z_]\w*)\(`)
@@ -547,7 +593,7 @@ func (r *refactoring) implements(n *model.Node, i *iface) bool {
 	have := map[string]bool{}
 	types := append([]string{owner(n)}, r.e.allBases(owner(n))...)
 	for _, m := range r.e.symbolsNamed(i.methods) {
-		if m.Lang == "go" && has(types, owner(m)) && (owner(m) != owner(n) || path.Dir(m.Path) == path.Dir(n.Path)) {
+		if m.Lang == "go" && slices.Contains(types, owner(m)) && (owner(m) != owner(n) || path.Dir(m.Path) == path.Dir(n.Path)) {
 			have[m.Name] = true
 		}
 	}
@@ -570,20 +616,18 @@ func (r *refactoring) shared() string {
 	if len(names) == 0 {
 		return ""
 	}
-	why := "interface " + strings.Join(dedupeStrings(names), ", ") + " requires this method"
+	why := "interface " + strings.Join(model.Dedupe(names), ", ") + " requires this method"
 	if len(r.linked) > 0 {
 		var ts []string
 		for _, n := range r.linked {
 			ts = append(ts, owner(n))
 		}
-		why += "; also implemented by " + capStr(dedupeStrings(ts), 5)
+		why += "; also implemented by " + capStr(model.Dedupe(ts), 5)
 	}
 	return why
 }
 
-func (r *refactoring) abs(rel string) string {
-	return filepath.Join(r.e.ix.Root(), filepath.FromSlash(rel))
-}
+func (r *refactoring) abs(rel string) string { return r.e.abs(rel) }
 
 // file returns the scan of any indexed file, loading it on demand.
 func (r *refactoring) file(p string) *refFile {
@@ -606,6 +650,9 @@ func defAt(f *refFile, o *parser.Occurrence, name string) *model.Node {
 	for _, s := range f.scan.Symbols {
 		if s.Kind == model.KindNamespace || s.Kind == model.KindImpl || nameToken(s) != name || o.Line < s.StartLine || o.Line > s.EndLine {
 			continue
+		}
+		if s.Lang == "go" && s.Kind == model.KindTrait && o.Params != nil {
+			continue // a method of an interface with the same name
 		}
 		if best == nil || s.Lines() <= best.Lines() {
 			best = s
@@ -640,6 +687,9 @@ func (r *refactoring) judge(ctx context.Context) (sites, texts []*refSite) {
 				continue
 			}
 			s.v, s.why = r.classify(f, o)
+			if s.v == yes {
+				s.why = "" // reasons are for open decisions
+			}
 			if s.v == no {
 				clean = clean && (o.Role != parser.RoleLocal && o.Bound < 0)
 				continue
@@ -699,7 +749,7 @@ var stdMethods = strings.Fields("Read Write Close Seek ReadAt WriteAt ReadFrom W
 
 // addNotes warns about uses that no source code shows.
 func (r *refactoring) addNotes() {
-	if r.lang == "go" && r.isMethod && has(stdMethods, r.name) {
+	if r.lang == "go" && r.isMethod && slices.Contains(stdMethods, r.name) {
 		r.notes = append(r.notes, owner(r.target)+" may no longer satisfy a standard library interface that requires "+r.name)
 	}
 	if r.lang == "python" {
@@ -713,7 +763,7 @@ func (r *refactoring) addNotes() {
 				}
 			}
 			for _, b := range r.e.allBases(owner(n)) {
-				if r.isMethod && r.opt.Rename != "" && !r.e.isRepoType(b, "python") && !has([]string{"object", "ABC", "Protocol", "Generic", "Exception", "Enum", "NamedTuple", "TypedDict"}, lastSeg(b)) {
+				if r.isMethod && r.opt.Rename != "" && !r.e.isRepoType(b, "python") && !slices.Contains([]string{"object", "ABC", "Protocol", "Generic", "Exception", "Enum", "NamedTuple", "TypedDict"}, lastSeg(b)) {
 					r.notes = append(r.notes, fmt.Sprintf("base class %s is not in this repository; check that it does not define %s", b, r.name))
 					return
 				}
@@ -759,7 +809,8 @@ func (r *refactoring) private() bool {
 	return false
 }
 
-func (r *refactoring) classify(f *refFile, o *parser.Occurrence) (verdict, string) {
+// syntactic judges an occurrence by the index alone.
+func (r *refactoring) syntactic(f *refFile, o *parser.Occurrence) (verdict, string) {
 	if r.lang == "go" && r.private() && path.Dir(f.path) != path.Dir(r.target.Path) {
 		return no, ""
 	}
@@ -962,7 +1013,7 @@ func (r *refactoring) scoped(f *refFile, o *parser.Occurrence) (verdict, string)
 	switch {
 	case o.Qual == "":
 		return when(len(ns) == 0), ""
-	case has(ns, seg):
+	case slices.Contains(ns, seg):
 		return yes, ""
 	case len(ns) == 0 || r.e.isRepoType(seg, r.lang):
 		return no, ""
@@ -983,7 +1034,7 @@ func (r *refactoring) member(f *refFile, o *parser.Occurrence) (verdict, string)
 				return no, ""
 			}
 			if t, known := r.e.evalType(o.Type, r.lang, 0); o.Type != "" && known {
-				return when(has(r.e.allBases(lastSeg(t)), r.name)), ""
+				return when(slices.Contains(r.e.allBases(lastSeg(t)), r.name)), ""
 			}
 			return maybe, "may be the embedded field " + r.name
 		case r.lang == "go":
@@ -1231,6 +1282,9 @@ func typeParam(f *refFile, o *parser.Occurrence, t string) bool {
 	return false
 }
 
+// unknownRecv is the reason given for a yes that rests on the name alone.
+const unknownRecv = "receiver type unknown"
+
 // unknown decides about a member of a value whose type is not known. It is
 // the target only if nothing else can be meant.
 func (r *refactoring) unknown(o *parser.Occurrence, why string) (verdict, string) {
@@ -1252,13 +1306,13 @@ func (r *refactoring) unknown(o *parser.Occurrence, why string) (verdict, string
 		alt = append(alt, "a field")
 	}
 	if len(alt) > 0 {
-		return maybe, why + "; could be " + capStr(dedupeStrings(alt), 3)
+		return maybe, why + "; could be " + capStr(model.Dedupe(alt), 3)
 	}
 	if w := r.shared(); w != "" {
 		return maybe, w
 	}
 	if r.private() || distinctive(r.name) {
-		return yes, ""
+		return yes, unknownRecv
 	}
 	return maybe, why
 }
@@ -1275,20 +1329,8 @@ func orThis(s string) string {
 // goImports reports whether an import path is the target's package.
 func (r *refactoring) goImports(imp string) bool {
 	dir := path.Dir(r.target.Path)
-	for d := dir; ; d = path.Dir(d) {
-		if b, err := os.ReadFile(r.abs(path.Join(d, "go.mod"))); err == nil {
-			if m := goModule.FindSubmatch(b); m != nil {
-				rel := strings.TrimPrefix(strings.TrimPrefix(dir, d), "/")
-				if d == "." {
-					rel = dir
-				}
-				return imp == path.Join(string(m[1]), rel)
-			}
-		}
-		if d == "." || d == "/" {
-			return imp == dir || strings.HasSuffix(imp, "/"+dir)
-		}
-	}
+	p := r.e.goImportPath(dir)
+	return imp == p || p == dir && strings.HasSuffix(imp, "/"+dir) // no go.mod
 }
 
 // ---- Python ----
@@ -1713,7 +1755,7 @@ func (r *refactoring) cVisible(f *refFile, o *parser.Occurrence, in *model.Node)
 	if outer := owner(r.target); mine < 0 && r.isType && len(r.e.ownerTypes(outer, r.lang)) > 0 {
 		// nested in a class: only its members and those of derived classes see it
 		for _, c := range here {
-			if has(r.e.allBases(c), outer) {
+			if slices.Contains(r.e.allBases(c), outer) {
 				return yes, ""
 			}
 		}
@@ -1724,7 +1766,7 @@ func (r *refactoring) cVisible(f *refFile, o *parser.Occurrence, in *model.Node)
 			continue
 		}
 		if r.e.isMember(n) {
-			if in != nil && owner(in) != "" && (owner(in) == owner(n) || has(r.e.allBases(owner(in)), owner(n))) {
+			if in != nil && owner(in) != "" && (owner(in) == owner(n) || slices.Contains(r.e.allBases(owner(in)), owner(n))) {
 				return no, "" // the method hides it
 			}
 			continue
@@ -1762,7 +1804,7 @@ func (r *refactoring) checkNewName(ctx context.Context) string {
 	if to == r.name {
 		return "nothing changed: that is already the name\n"
 	}
-	if !regexp.MustCompile(`^[A-Za-z_]\w*$`).MatchString(to) || has(strings.Fields(keywords[langGroup(r.lang)]), to) {
+	if !regexp.MustCompile(`^[A-Za-z_]\w*$`).MatchString(to) || slices.Contains(strings.Fields(keywords[langGroup(r.lang)]), to) {
 		return fmt.Sprintf("error: %q is not a valid name; pass only the new short name\n", to)
 	}
 	taken := func(where string) string {
@@ -1777,7 +1819,7 @@ func (r *refactoring) checkNewName(ctx context.Context) string {
 			switch {
 			case r.isMethod:
 				a, b := owner(m), owner(n)
-				same = same && (a == b || has(r.e.allBases(a), b) || has(r.e.allBases(b), a)) && (r.lang != "go" || path.Dir(m.Path) == path.Dir(n.Path))
+				same = same && (a == b || slices.Contains(r.e.allBases(a), b) || slices.Contains(r.e.allBases(b), a)) && (r.lang != "go" || path.Dir(m.Path) == path.Dir(n.Path))
 			case r.lang == "go":
 				same = same && path.Dir(m.Path) == path.Dir(n.Path)
 			case r.lang == "python" || r.lang == "rust":
@@ -2033,7 +2075,7 @@ func maxRef(t string) int {
 // receiver (Type::method(&x, a), Class.method(obj, a)).
 func (r *refactoring) argsOf(s *refSite) *parser.List {
 	l := s.occ.Args
-	if l == nil || !r.isMethod || len(l.Items) == 0 || has(r.target.Modifiers, "static") || has(r.target.Modifiers, "classmethod") {
+	if l == nil || !r.isMethod || len(l.Items) == 0 || slices.Contains(r.target.Modifiers, "static") || slices.Contains(r.target.Modifiers, "classmethod") {
 		return l
 	}
 	seg := lastSeg(s.occ.Qual)
@@ -2190,6 +2232,9 @@ func (r *refactoring) run(ctx context.Context, sess *Session, sites, texts []*re
 		if r.opt.DryRun {
 			b.WriteString("preview, nothing changed. ")
 		} else {
+			if r.problem != "" {
+				b.WriteString(r.problem + "\n")
+			}
 			fmt.Fprintf(&b, "nothing changed: %d uncertain sites. Decide, then repeat the call with uncertain=skip, uncertain=change, or a comma-separated list of what to change: path:line, path, or receiver (the x of x.%s).\n", len(open), r.name)
 		}
 		fmt.Fprintf(&b, "certain: %s\n", summarize(sure))
@@ -2228,6 +2273,7 @@ func (r *refactoring) run(ctx context.Context, sess *Session, sites, texts []*re
 	}
 	if v := r.e.Verify(ctx, sess, ""); strings.Contains(v, "\nproblems (") {
 		v, _, _ = strings.Cut(v[strings.Index(v, "\nproblems (")+1:], "\ninfo:")
+		v, _, _ = strings.Cut(v, "\n"+possibleProblems) // uncertain calls are listed above
 		var bad []string
 		for _, l := range strings.Split(strings.TrimSpace(v), "\n")[1:] {
 			// other things with the old name were judged above
@@ -2430,7 +2476,7 @@ func (r *refactoring) listTexts(ctx context.Context, b *strings.Builder, texts [
 			left = append(left, p+":"+ln+": "+trim(code, 70))
 		}
 	}
-	left = dedupeStrings(left)
+	left = model.Dedupe(left)
 	if len(left) > 5 && !distinctive(r.name) {
 		fmt.Fprintf(b, "%d mentions of the word in comments, strings and other files left as they are\n", len(left))
 	} else if len(left) > 0 {

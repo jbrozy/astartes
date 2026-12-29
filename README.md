@@ -4,10 +4,11 @@ An MCP server that lets language models understand and change a codebase with as
 
 Instead of grepping and reading whole files, the model asks questions that start broad and get more specific: repo → directory → file → type → function. It can also request a complete working context for one target in a single call, with a token budget. Everything that can be decided statically is computed by the server: call graphs with type-aware resolution, references, dead code, change impact, argument-count mismatches, broken references after edits, cycles and patterns. The model spends no tokens on any of it.
 
-- **Languages:** C, C++, Rust, Python (plus Go, so the project can index itself)
-- **Fully local:** tree-sitter parsing, pure-Go SQLite, in-process embeddings (feature hashing by default, or a local ONNX transformer model). No network access, unless you opt in to the [Ollama embedder](#ollama-gpu).
+- **Languages:** C, C++, Rust, Python and Go
+- **Uses the language's own tooling:** tree-sitter finds where a name occurs; `gopls`, `rust-analyzer`, `clangd` or `pyright`, if installed, decide what it means there ([language servers](#language-servers))
+- **Fully local:** tree-sitter parsing, pure-Go SQLite, in-process embeddings (feature hashing by default, or a local ONNX transformer model). No network access, unless you opt in to the [Ollama embedder](#ollama-gpu); the language servers are started offline.
 - **Real-time:** a file watcher re-indexes only the files whose content changed (debounced, ~10–20 ms per update)
-- **Measured:** in an [A/B test with Claude Code](#ab-test-with-claude-code), finding all callers of a function cost **45% less** and took half the turns. Renaming symbols or changing parameters cost **68% less** when bulk edits with `sed` or `perl` are not pre-approved. Fixing small bugs and locating code cost the same as without ASTartes. Call resolution precision is **1.00** vs. 0.83 for name matching (see [Benchmark](#benchmark)).
+- **Measured:** in an [A/B test with Claude Code](#ab-test-with-claude-code), finding all callers of a function cost **57% less** and took about a third of the turns. Renaming symbols or changing parameters cost **75% less** when bulk edits with `sed` or `perl` are not pre-approved. Fixing small bugs cost the same as without ASTartes, locating code the same or slightly more. Call resolution precision is **1.00** vs. 0.83 for name matching (see [Benchmark](#benchmark)).
 
 ## Quick start
 
@@ -30,11 +31,11 @@ The index lives in `<root>/.astartes/index.db`. It is a cache that is rebuilt au
 
 | Tool | Does |
 |---|---|
-| `references` | Every occurrence of an identifier in code, with line, enclosing symbol and the code line. The answer to "who calls this" |
+| `references` | Every occurrence of an identifier in code, with line, enclosing symbol and the code line. The answer to "who calls this". A plain name lists every use of the name; `pkg.New`, `Type.size` or an id lists only that symbol's uses, with undecidable places apart and other uses of the name counted |
 | `refactor` | Renames a symbol, or changes its parameters and all calls, in one step ([details](#refactoring)) |
 | `explore` | Without a target: repo overview. File or directory: outline with summaries. Symbol (or a task description): everything needed to work on it, packed into a token budget: signature, doc, body, resolved callees, call sites with the calling line, repo types in the signature, small helper bodies. `view` limits it to one aspect (below) |
 | `search` | Hybrid search: BM25 plus vector similarity over names, docs, signatures and calls. `by: "name"` or `"substring"` finds definitions by name |
-| `verify` | After edits: call sites with a wrong argument count, removed symbols that are still referenced, new import cycles, C/C++ decl/def mismatches, signature changes with caller counts, new unreferenced symbols. Covers changes since the last `verify`, or since a git ref (`since: "HEAD"`) |
+| `verify` | After edits: call sites with a wrong argument count (apart, as possible problems, if the receiver type is unknown), removed symbols that are still referenced, new import cycles, C/C++ decl/def mismatches, signature changes with caller counts, new unreferenced symbols. Covers changes since the last `verify`, or since a git ref (`since: "HEAD"`) |
 | `analyze` | Repo-wide static checks ([below](#static-checks-analyze-check)), design patterns, index statistics, re-sync |
 
 Views of `explore`:
@@ -63,7 +64,7 @@ astartes refactor ParseInternalKey -params '$*, bool strict' -args '$*, false'  
 astartes refactor uv__cloexec -params '$2, $1' -args '$2, $1'                    # swap two
 ```
 
-`$1`, `$2` are the current parameters or arguments, `$*` all of them. One call changes the definition, declarations, overrides, imports and every call. Files are parsed again for exact positions, and each occurrence of the name is judged: it means the target, something else, or it is uncertain (for example `x.size()` when the type of `x` is unknown and two types have a `size`).
+`$1`, `$2` are the current parameters or arguments, `$*` all of them. One call changes the definition, declarations, overrides, imports and every call. Files are parsed again for exact positions, and each occurrence of the name is judged, by the language server if there is one: it means the target, something else, or it is uncertain (for example `x.size()` when the type of `x` is unknown and two types have a `size`).
 
 - **Nothing is changed if anything is uncertain.** The answer lists those places; the next call decides with `uncertain: "skip"`, `"change"` or a list of places. `dry_run` only shows what would change.
 - **Refused** are changes that cannot work: names already taken in the same scope, entry points, tests, operators, methods prescribed by a foreign trait or base class, calls that pass `*args` where a position is needed.
@@ -76,7 +77,7 @@ astartes refactor uv__cloexec -params '$2, $1' -args '$2, $1'                   
 |---|---|
 | `summary` | Counts for all checks |
 | `unused` | Never-referenced functions, methods, macros and types. Scope- and language-aware; skips entry points, tests, overrides, trait impls, framework decorators and `extern "C"` |
-| `arity` | Call sites whose argument count no candidate target accepts. Handles defaults, variadics, `self`, constructors and macros |
+| `arity` | Call sites whose argument count no candidate target accepts. Handles defaults, variadics, `self`, constructors and macros. Each hit is confirmed like a refactoring site; `(receiver type unknown)` marks those that rest on a distinctive name alone. Calls that may mean something else are only counted |
 | `hotspots` | Complexity, length, fan-in/fan-out, largest types |
 | `cycles` | Import/include cycles (Tarjan SCC; Go at package level) |
 | `duplicates` | Functions with identical bodies |
@@ -90,6 +91,7 @@ astartes refactor uv__cloexec -params '$2, $1' -args '$2, $1'                   
 Optional: put `astartes.json` in the repository root (see [`astartes.example.json`](astartes.example.json); `//` comments are allowed). Settings:
 - `embedder`
 - `ignore`, with extra gitignore-style patterns
+- `lsp`, with `enabled`, `disable` (`["rust"]`) and `timeout_ms`
 - `max_file_size`
 - `languages`
 - `watch_debounce_ms`
@@ -101,6 +103,25 @@ Optional: put `astartes.json` in the repository root (see [`astartes.example.jso
 - anchoring with `/`, `dir/`, `*`, `?`, `[…]`, `**` and `\` escapes
 
 Changing a `.gitignore` triggers a rescan.
+
+### Language servers
+
+Nothing needs to be configured. A server is started when it is first needed, kept while ASTartes runs, and stopped after 15 idle minutes. `analyze` with `check: "index"` (or `astartes status`) shows which ones were found.
+
+| Language | Server | Install | Project setup it reads |
+|---|---|---|---|
+| Go | `gopls` | `go install golang.org/x/tools/gopls@latest` | `go.mod`, `go.work` |
+| Rust | `rust-analyzer` | `rustup component add rust-analyzer` | `Cargo.toml`, also below the root |
+| C, C++ | `clangd` | with LLVM or Xcode | `compile_commands.json` in the root or `build/` (CMake: `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`) |
+| Python | `basedpyright` or `pyright` | `npm install -g pyright` | `pyproject.toml`, `pyrightconfig.json`, packages in `$VIRTUAL_ENV`, `.venv` or `venv` |
+
+They are searched in `$PATH`, then in the usual places (`~/go/bin`, `~/.cargo/bin`, `~/.local/bin`, Homebrew, Mason).
+
+- **What they decide:** every use of a name in `references` (with an id or qualified name), `refactor` and the calls that `arity` and `verify` report, and the callers and callees in `explore`. Answers say `checked by gopls`.
+- **What they do not:** `unused`, `untested`, cycles and search work on the index alone.
+- **Fallback:** where a server has no answer, the [built-in inference](#how-it-works) decides as before. That happens without a server, in code excluded by build tags or `#if`, and for untyped Python values. If a server is too slow or fails, the answer says so; callers are then marked `name-based` or `partly name-based`, also for names with more than 400 call sites.
+- **Offline and passive:** servers may not download modules (`GOPROXY=off`, `CARGO_NET_OFFLINE`), so run `go mod download` or `cargo fetch` once. Cargo build scripts and proc macros are not run, and the Python interpreter is not started, because the index is also used on code nobody has reviewed. Code generated by those macros is therefore not seen. `rust-analyzer` does run `cargo` and `rustc`, but always your default toolchain: compilers, wrappers and `rustflags` from `.cargo/config.toml` and the choice in `rust-toolchain.toml` are overridden, so code behind a `--cfg` set there counts as inactive.
+- **Another command:** set `ASTARTES_LSP_GO`, `_RUST`, `_C` or `_PYTHON`, e.g. `ASTARTES_LSP_C="/opt/llvm/bin/clangd --background-index=false"`. This is an environment variable on purpose: `astartes.json` comes with the repository and must not be able to start programs.
 
 ### Local embedding model
 
@@ -158,6 +179,7 @@ internal/indexer    incremental sync (mtime/size → sha256), parallel parsing,
                     summaries, dir/repo tree, gitignore, symbol-level change
                     log, fsnotify watcher
 internal/embed      hashing, ONNX (+ WordPiece tokenizer) and Ollama embedders
+internal/lsp        client for gopls, rust-analyzer, clangd, pyright
 internal/store      SQLite (nodes, calls, callsites, bases, imports, refs,
                     patterns, FTS5) + in-memory vector index
 internal/query      lookups, type evaluation, analyses, context packing,
@@ -166,7 +188,9 @@ internal/mcpserver  MCP tool definitions
 internal/config     astartes.json
 ```
 
-**Type-aware call resolution.** While parsing, every function gets a small type environment:
+**What a name means** is asked from the language server with go-to-definition, for exactly the positions tree-sitter found. The definition it names is matched with the symbol in the index. Declarations, overrides and implementations still count as one symbol.
+
+**Built-in inference,** used where there is no answer. While parsing, every function gets a small type environment:
 - parameters and their annotations
 - `let x: T` / `T x;` / `var x T`
 - constructors and literals: `T(...)`, `T{...}`, `new T`, `make_unique<T>`
@@ -184,15 +208,31 @@ Receiver calls are recorded with the inferred type, or with a deferred expressio
 |---|---|---|
 | Call resolution precision / recall (11 functions, 5 languages) | **1.00 / 1.00** | name matching 0.83 / 1.00 |
 | Search MRR (8 questions, hashing embedder) | **1.00** (8/8 top-1) | — |
-| Tokens to understand 27 functions of this repo | **19.9k** | reading the files: 291.8k (**14.6×**) |
+| Tokens to understand 26 functions of this repo | **23.4k** | reading the files: 425.4k (**18.2×**) |
 
-`verify` and `arity` were also tested with injected bugs (missing arguments, extra arguments, removed but still-called functions, header/definition drift in C, Python and Rust). All were found, with no false positives on the clean samples, this repo and tree-sitter's C sources.
+`verify` and `arity` were also tested with injected bugs (missing arguments, extra arguments, removed but still-called functions, header/definition drift in C, Python and Rust). All were found, with no false positives on the clean samples, this repo and tree-sitter's C sources. On the pinned releases of gin, click, ripgrep, libuv and leveldb, which all work, `arity` reports 4 call sites, all false and marked `(receiver type unknown)`.
 
-The token row compares against reading whole files, once per function. It is an upper bound, not what an agent saves in practice; the A/B test below measures that.
+The numbers in this section are for the built-in inference, without language servers.
+
+`references` with an id was compared with `gopls` on 66 sampled functions and methods of gin and this repo, about two thirds of them with a name that others share. Of the 354 lines `gopls` lists, 322 were reported as certain, 31 as uncertain and 1 was missed. No certain line was wrong; 242 further lines were listed as uncertain although they mean something else, mostly methods with common names. The other languages have no such comparison.
+
+With language servers, on the same pinned releases (places reported as certain / uncertain):
+
+| Symbol | Server | Inference only | With server |
+|---|---|---|---|
+| gin `Context.Get` | gopls | 21 / 7 | 21 / 0 |
+| leveldb `DBImpl::Get` | clangd | 15 / 10 | 21 / 3 |
+| leveldb `Slice::size` | clangd | 148 / 134 | 155 / 12 |
+| click `BaseCommand.main` | pyright | 5 / 2 | 7 / 0 |
+| click `Context.invoke` | pyright | 4 / 257 | 10 / 250 |
+
+These are examples, not a benchmark. Some of the 148 "certain" places were wrong (`std::string::size`); after renaming `Slice::size` with clangd, leveldb still builds. Untyped Python stays uncertain: most of the 250 places are calls on a pytest fixture. With clangd, the first question about a very common name is slow (`size` in leveldb: about 15–20 s on an 8-core Mac), later ones are answered from memory until a file changes.
+
+The token row compares against reading whole files, once per function, so it changes with every edit to this repo and grows with file size. It is an upper bound, not what an agent saves in practice; the A/B test below measures that.
 
 ### A/B test with Claude Code
 
-`bench/ab/run.py` lets Claude Code solve the same 25 tasks with and without ASTartes (server and skill) on pinned versions of gin (Go), click (Python), ripgrep (Rust), libuv (C) and leveldb (C++). Per repo there is one task each to find all callers, locate code from a description, fix an injected bug, and do a refactoring (three renames, one parameter swap, one added parameter). A second set of caller tasks (`heldout`) was written after tuning, to check that improvements carry over. Answers are checked against ground truth found without ASTartes, fixes with tests, refactorings against a reference solution plus a build or tests.
+`bench/ab/run.py` lets Claude Code solve the same 25 tasks with and without ASTartes (server and skill) on pinned versions of gin (Go), click (Python), ripgrep (Rust), libuv (C) and leveldb (C++). Per repo there is one task each to find all callers, locate code from a description, fix an injected bug, and do a refactoring (three renames, one parameter swap, one added parameter). A second set of caller tasks (`heldout`) was written after the first tuning, to check that improvements carry over; the tools have changed since those tasks were first run. Answers are checked against ground truth found without ASTartes, fixes with tests, refactorings against a reference solution plus a build or tests.
 
 ```sh
 python3 bench/ab/run.py validate                       # free: checks the tasks themselves
@@ -201,17 +241,20 @@ python3 bench/ab/run.py run --model sonnet --reps 3    # full test, 150 runs, st
 python3 bench/ab/run.py report --out bench/ab/results/<run>
 ```
 
-Results with Sonnet 5.6 (2026-12-26, 3 repetitions; all scored runs solved in both arms). The refactorings were a separate experiment on the same day, with 14 of 15 pairs scored; the other rows come from one experiment with 120 runs:
+Results with Sonnet 5.6 (2026-12-26, 3 repetitions, one experiment with 150 runs, $7.96; every run solved in both arms):
 
 | Tasks | Cost | 95% CI | Turns |
 |---|---|---|---|
-| find callers (10, of which 5 held out) | **−45%** | −54% … −35% | −50% |
-| only the 5 held-out ones | −48% | −59% … −34% | −51% |
-| refactor (5) | **−68%** | −76% … −56% | −86% |
-| fix a bug (5) | ±0% | −10% … +8% | −4% |
-| locate code (5) | ±0% | −12% … +10% | ±0% |
+| find callers (10, of which 5 held out) | **−57%** | −62% … −49% | −64% |
+| only the 5 held-out ones | −56% | −64% … −46% | −58% |
+| refactor (5) | **−75%** | −79% … −68% | −87% |
+| fix a bug (5) | −1% | −8% … +5% | −4% |
+| locate code (5) | +12% | +2% … +29% | −3% |
+| all (25) | −48% | −59% … −33% | −66% |
 
-**The refactoring gain depends on permissions.** Runs use `acceptEdits`, where `sed -i` and `perl -pi` need an approval that nobody gives, while the ASTartes tools are allowed. In every baseline run Claude tried such a bulk edit, was denied, and then edited the places one by one (23 turns on average instead of 3). Where these commands are allowed, expect a smaller gain; that is not measured. There are no held-out refactoring tasks either.
+Most of the +12% comes from one run that wrote about three times as much to the prompt cache as the others; without that pair it is +3%.
+
+**The gains depend on permissions.** Runs use `acceptEdits`, where `sed -i` and `perl -pi` need an approval that nobody gives, while the ASTartes tools are allowed. In every baseline refactoring run Claude tried such a bulk edit, was denied, and then edited the places one by one (22 turns on average instead of 3). Where these commands are allowed, expect a smaller gain; that is not measured. There are no held-out refactoring tasks either. The caller tasks are affected too: in 29 of 30 baseline runs at least one command was denied, mostly `awk` or `python3` scripts and combined greps, against none in the 30 runs with ASTartes.
 
 Claude used ASTartes for the caller and refactoring tasks and plain grep/Read for the others. The total therefore depends on the mix of tasks. The tasks are small; long sessions and other models are not measured.
 
@@ -219,6 +262,6 @@ It needs `claude`, Go, Rust, CMake and a C/C++ compiler. Runs use your Claude ac
 
 ## Limitations
 
-- Type inference is local and heuristic, not a full type checker. Generics, trait objects, macros generating code, reflection and runtime-registered callbacks are only partly visible. When a type cannot be inferred, resolution falls back to name matching.
+- Without a language server, type inference is local and heuristic, not a full type checker. Generics, trait objects, macros generating code, reflection and runtime-registered callbacks are only partly visible. When a type cannot be inferred, resolution falls back to name matching.
 - `unused` for libraries reports the public API under `public`. Treat `private` hits as high confidence.
 - The ONNX embedder supports WordPiece tokenizers only.

@@ -1,12 +1,15 @@
 package query
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
 
 	"github.com/astartes/astartes/internal/model"
+	"github.com/astartes/astartes/internal/parser"
 	"github.com/astartes/astartes/internal/store"
 )
 
@@ -28,7 +31,7 @@ func paramRange(n *model.Node, viaReceiver bool) (lo, hi int, ok bool) {
 			}
 		}
 	}
-	if has(n.Modifiers, "operator") || strings.HasPrefix(n.Name, "operator") {
+	if slices.Contains(n.Modifiers, "operator") || strings.HasPrefix(n.Name, "operator") {
 		return 0, 0, false
 	}
 	name := strings.TrimSuffix(n.Name, "!")
@@ -49,7 +52,10 @@ func paramRange(n *model.Node, viaReceiver bool) (lo, hi int, ok bool) {
 		if start < 0 {
 			start = strings.Index(sig, name+"<")
 			if start >= 0 {
-				start = strings.Index(sig[start:], "(") + start - len(name)
+				// skip the generics, which may contain parentheses: <F: Fn()>
+				if end := closingAngle(sig, start+len(name)); end > 0 {
+					start = end + 1 - len(name)
+				}
 			}
 		}
 		if start >= 0 {
@@ -76,8 +82,8 @@ func paramRange(n *model.Node, viaReceiver bool) (lo, hi int, ok bool) {
 		first = false
 		switch n.Lang {
 		case "python":
-			if isFirst && !strings.HasPrefix(p, "*") && n.Kind == model.KindMethod && !has(n.Modifiers, "static") {
-				if !viaReceiver && !has(n.Modifiers, "classmethod") {
+			if isFirst && !strings.HasPrefix(p, "*") && n.Kind == model.KindMethod && !slices.Contains(n.Modifiers, "static") {
+				if !viaReceiver && !slices.Contains(n.Modifiers, "classmethod") {
 					lo++
 					hi++
 				}
@@ -126,8 +132,17 @@ func paramRange(n *model.Node, viaReceiver bool) (lo, hi int, ok bool) {
 	return lo, hi, true
 }
 
-// arityIssues checks call sites under prefix (or in the given files).
-func (e *Engine) arityIssues(sites []store.Site) []string {
+// arityIssue is a call that does not fit the parameters of what it seems to
+// call.
+type arityIssue struct {
+	site    store.Site
+	targets []*model.Node // all that it can mean, none of them fits
+	text    string
+	open    bool // it is not certain that the site calls one of them
+}
+
+// arityIssues checks the given call sites. It stops when ctx is done.
+func (e *Engine) arityIssues(ctx context.Context, sites []store.Site) ([]arityIssue, error) {
 	srcIDs := map[string]bool{}
 	for _, s := range sites {
 		srcIDs[s.Src] = true
@@ -137,8 +152,18 @@ func (e *Engine) arityIssues(sites []store.Site) []string {
 		ids = append(ids, id)
 	}
 	srcs, _ := e.st.GetMany(ids)
-	var out []string
+	js := &judges{e: e, p: parser.New(), byID: map[string]*refactoring{}, scans: map[string]*scanned{}}
+	defer js.p.Close()
+	// one time limit for all sites, not one for each
+	ask, cancel := context.WithTimeout(ctx, e.lspWait)
+	defer cancel()
+	js.ask = ask
+	shape := e.callShape()
+	var out []arityIssue
 	for _, s := range sites {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if s.NArgs < 0 {
 			continue
 		}
@@ -155,24 +180,18 @@ func (e *Engine) arityIssues(sites []store.Site) []string {
 			call = s.Qual + sep + s.Callee
 		}
 		cands := e.resolveCalls(from, []string{call})[call]
-		if !s.Recv && s.Qual == "" && (from.Lang == "go" || from.Lang == "rust" || from.Lang == "python") {
-			var plain []*model.Node
-			for _, c := range cands {
-				if c.Kind != model.KindMethod {
-					plain = append(plain, c)
-				}
-			}
-			if len(plain) < len(cands) && e.isRepoType(s.Callee, from.Lang) {
-				continue // T(x) is a conversion / constructor
-			}
-			cands = plain
+		form := store.CallSite{Src: s.Src, Path: s.Path, Callee: s.Callee, Qual: s.Qual, Recv: s.Recv}
+		fit := slices.DeleteFunc(slices.Clone(cands), func(c *model.Node) bool { return !shape.reaches(form, c, e.isMember(c)) })
+		if len(fit) < len(cands) && !s.Recv && s.Qual == "" && e.isRepoType(s.Callee, from.Lang) {
+			continue // T(x) is a conversion / constructor
 		}
+		cands = fit
 		if len(cands) == 0 || len(cands) > 4 {
 			continue
 		}
 		fits := false
 		var expect []string
-		var target *model.Node
+		var targets []*model.Node
 		for _, c := range cands {
 			t := c
 			if c.Kind == model.KindClass && c.Lang == "python" {
@@ -192,11 +211,11 @@ func (e *Engine) arityIssues(sites []store.Site) []string {
 				fits = true
 				break
 			}
-			if s.NArgs >= lo && (hi < 0 || s.NArgs <= hi) {
+			if s.NArgs >= lo && (hi < 0 || s.NArgs <= hi) || e.declAccepts(t, s.NArgs) {
 				fits = true
 				break
 			}
-			target = t
+			targets = append(targets, t)
 			switch {
 			case hi < 0:
 				expect = append(expect, fmt.Sprintf("≥%d", lo))
@@ -206,14 +225,129 @@ func (e *Engine) arityIssues(sites []store.Site) []string {
 				expect = append(expect, fmt.Sprintf("%d-%d", lo, hi))
 			}
 		}
-		if fits || target == nil {
+		if fits || len(targets) == 0 {
 			continue
 		}
-		out = append(out, fmt.Sprintf("  %s:%d %s(%d args) expects %s: %s `%s`", s.Path, s.Line, s.Callee, s.NArgs,
-			strings.Join(dedupeStrings(expect), " or "), target.ID, trim(target.Signature, 120)))
+		target := targets[len(targets)-1]
+		sure, note, open := false, "", ""
+		for _, c := range cands {
+			v, why, err := js.means(ctx, s, c)
+			if err != nil {
+				return nil, err
+			}
+			if v == maybe && open == "" {
+				open = why
+			}
+			if v != yes {
+				continue
+			}
+			if sure, note = true, ""; why == "" {
+				break
+			}
+			note = " (" + why + ")"
+		}
+		if !sure {
+			if open == "" {
+				continue
+			}
+			note = " (" + open + ")"
+		}
+		out = append(out, arityIssue{site: s, targets: targets, open: !sure,
+			text: fmt.Sprintf("  %s:%d %s(%d args) expects %s%s: %s `%s`", s.Path, s.Line, s.Callee, s.NArgs,
+				strings.Join(model.Dedupe(expect), " or "), note, target.ID, trim(target.Signature, 120))})
 	}
-	sort.Strings(out)
-	return out
+	sort.Slice(out, func(i, j int) bool { return out[i].text < out[j].text })
+	return out, ctx.Err()
+}
+
+// declAccepts reports whether another declaration of a C++ function takes n
+// arguments: default arguments are written in the header only.
+func (e *Engine) declAccepts(t *model.Node, n int) bool {
+	if t.Lang != "cpp" {
+		return false
+	}
+	for _, d := range e.symbolsNamed([]string{t.Name}) {
+		if d.ID == t.ID || !e.sameSymbol(t, d) {
+			continue
+		}
+		if lo, hi, ok := paramRange(d, true); ok && n >= lo && (hi < 0 || n <= hi) {
+			return true
+		}
+	}
+	return false
+}
+
+// judges decide whether call sites mean a symbol, one judge per symbol.
+type judges struct {
+	e     *Engine
+	p     *parser.Parser
+	ask   context.Context         // limits the time spent on language servers
+	byID  map[string]*refactoring // nil if the files could not be read
+	scans map[string]*scanned     // by language and name, nil if unreadable
+}
+
+// means judges whether a call site calls t, like an occurrence in a
+// refactoring; a yes with a reason rests on the name alone. The index alone
+// resolves by name when it does not know the receiver, which is too weak to
+// call something an error.
+func (js *judges) means(ctx context.Context, s store.Site, t *model.Node) (verdict, string, error) {
+	r, ok := js.byID[t.ID]
+	if !ok {
+		var err error
+		if r, err = js.judge(ctx, t); err != nil {
+			return no, "", err
+		}
+		js.byID[t.ID] = r
+	}
+	if r == nil {
+		return maybe, "not all files with this name could be read", nil
+	}
+	if r.target == nil {
+		return no, "", nil
+	}
+	f := r.byPath[s.Path]
+	if f == nil {
+		return no, "", nil
+	}
+	for i := range f.scan.Occurrences {
+		if o := &f.scan.Occurrences[i]; o.Args != nil && o.Args.Open == s.Pos {
+			r.consult(js.ask, func(g *refFile, x *parser.Occurrence) bool { return x == o })
+			v, why := r.classify(f, o)
+			return v, why, nil
+		}
+	}
+	return no, "", nil
+}
+
+func (js *judges) judge(ctx context.Context, t *model.Node) (*refactoring, error) {
+	r := &refactoring{e: js.e, p: js.p, in: map[string]bool{}, byPath: map[string]*refFile{}, only: map[string]bool{}}
+	r.aim([]*model.Node{t})
+	if r.target == nil {
+		return r, nil
+	}
+	key := langGroup(r.lang) + " " + r.name
+	sc, ok := js.scans[key]
+	if !ok {
+		refs, err := js.e.st.References(r.name)
+		for _, x := range refs {
+			r.only[x.Path] = true
+		}
+		if err == nil {
+			sc, err = r.scan(ctx)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			sc = nil
+		}
+		js.scans[key] = sc
+	}
+	if sc == nil {
+		return nil, nil
+	}
+	r.use(sc)
+	return r, nil
 }
 
 // callsParam reports whether a plain call invokes a callback parameter of the
@@ -233,19 +367,20 @@ func callsParam(from *model.Node, s store.Site) bool {
 	return false
 }
 
-func dedupeStrings(l []string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, s := range l {
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
+// arity returns the calls under a path prefix that are certainly wrong, and
+// the number of those whose target is not certain.
+func (e *Engine) arity(ctx context.Context, prefix string) (wrong []string, open int, err error) {
+	sites, err := e.st.SitesIn(prefix)
+	if err != nil {
+		return nil, 0, err
+	}
+	issues, err := e.arityIssues(ctx, sites)
+	for _, i := range issues {
+		if i.open {
+			open++
+		} else {
+			wrong = append(wrong, i.text)
 		}
 	}
-	return out
-}
-
-func (e *Engine) arity(prefix string) []string {
-	sites, _ := e.st.SitesIn(prefix)
-	return e.arityIssues(sites)
+	return wrong, open, err
 }

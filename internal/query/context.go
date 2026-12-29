@@ -2,6 +2,7 @@ package query
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,7 +25,7 @@ import (
 //
 // target may be anything resolve accepts, or a task description, in which
 // case the best search hits are used as seeds.
-func (e *Engine) Context(sess *Session, target string, budget int) string {
+func (e *Engine) Context(ctx context.Context, sess *Session, target string, budget int) string {
 	if budget <= 0 {
 		budget = 1500
 	}
@@ -43,6 +44,7 @@ func (e *Engine) Context(sess *Session, target string, budget int) string {
 	if len(seeds) == 1 && !seeds[0].Kind.IsSymbol() {
 		return Budget(e.Explore(seeds[0].ID, 0), budget)
 	}
+	q := e.lookup(ctx)
 	p := &packer{budget: budget * 4, sess: sess}
 	p.add(0, how)
 	seen := map[string]bool{}
@@ -101,7 +103,7 @@ func (e *Engine) Context(sess *Session, target string, budget int) string {
 		}
 
 		// callees
-		res := e.resolveCalls(s, s.Calls)
+		res := e.callees(q, s)
 		var callees []*model.Node
 		var ext []string
 		for _, c := range s.Calls {
@@ -131,7 +133,7 @@ func (e *Engine) Context(sess *Session, target string, budget int) string {
 
 		// call sites with the calling line
 		if s.Kind.IsCallable() || s.Kind == model.KindDeclaration || s.Kind == model.KindMacro {
-			callers := e.callers([]*model.Node{s}, 30)
+			callers := e.callers(q, []*model.Node{s}, 30)
 			ids := map[string]bool{}
 			for _, c := range callers {
 				ids[c.ID] = true
@@ -148,6 +150,9 @@ func (e *Engine) Context(sess *Session, target string, budget int) string {
 				fmt.Fprintf(&sb, "  %s:%d (in %s) %s\n", st.Path, st.Line, strings.TrimPrefix(st.Src, st.Path+"#"), trim(src, 140))
 			}
 			if n > 0 {
+				if q.partial {
+					sb.WriteString(partlyByName)
+				}
 				p.add(pri+4, fmt.Sprintf("called from (%d callers):\n%s", len(callers), sb.String()))
 			}
 		}

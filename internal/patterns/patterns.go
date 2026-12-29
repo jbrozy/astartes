@@ -6,6 +6,7 @@ package patterns
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/astartes/astartes/internal/model"
@@ -81,15 +82,15 @@ func DetectFile(file *model.Node, symbols []*model.Node) {
 		sig := s.Signature
 		lang := s.Lang
 
-		if has(s.Modifiers, "constructor") || (lang == "python" && s.Name == "__init__") {
+		if slices.Contains(s.Modifiers, "constructor") || (lang == "python" && s.Name == "__init__") {
 			add("constructor")
 		}
-		if has(s.Modifiers, "destructor") || (lang == "python" && s.Name == "__del__") {
+		if slices.Contains(s.Modifiers, "destructor") || (lang == "python" && s.Name == "__del__") {
 			add("destructor")
 		}
 		if s.Kind.IsCallable() || s.Kind == model.KindDeclaration {
 			// factories
-			if (reFactory.MatchString(s.Name) || (lang == "go" && reGoFactory.MatchString(s.Name))) && s.Name != "new" && !has(s.Modifiers, "constructor") {
+			if (reFactory.MatchString(s.Name) || (lang == "go" && reGoFactory.MatchString(s.Name))) && s.Name != "new" && !slices.Contains(s.Modifiers, "constructor") {
 				if returnsSomething(s) {
 					add("factory")
 				}
@@ -97,7 +98,7 @@ func DetectFile(file *model.Node, symbols []*model.Node) {
 			if lang == "rust" && s.Name == "new" {
 				add("constructor")
 			}
-			if (lname == "instance" || lname == "get_instance" || lname == "getinstance" || lname == "shared" || lname == "default_instance" || lname == "global") && (has(s.Modifiers, "static") || has(s.Modifiers, "classmethod")) {
+			if (lname == "instance" || lname == "get_instance" || lname == "getinstance" || lname == "shared" || lname == "default_instance" || lname == "global") && (slices.Contains(s.Modifiers, "static") || slices.Contains(s.Modifiers, "classmethod")) {
 				add("singleton")
 			}
 			if strings.HasPrefix(lname, "visit") || lname == "accept" {
@@ -106,13 +107,13 @@ func DetectFile(file *model.Node, symbols []*model.Node) {
 			if containsAny(lname, "subscribe", "unsubscribe", "notify", "add_listener", "addlistener", "on_event", "add_observer", "register_handler", "add_handler", "emit") {
 				add("observer")
 			}
-			if has(s.Modifiers, "async") {
+			if slices.Contains(s.Modifiers, "async") {
 				add("async")
 			}
-			if has(s.Modifiers, "uses-unsafe") || has(s.Modifiers, "unsafe") {
+			if slices.Contains(s.Modifiers, "uses-unsafe") || slices.Contains(s.Modifiers, "unsafe") {
 				add("unsafe")
 			}
-			if has(s.Modifiers, "operator") || rePyOps.MatchString(s.Name) {
+			if slices.Contains(s.Modifiers, "operator") || rePyOps.MatchString(s.Name) {
 				add("operator-overloading")
 			}
 			if s.Name == "__enter__" || s.Name == "__exit__" || s.Name == "__aenter__" || s.Name == "__aexit__" {
@@ -121,17 +122,17 @@ func DetectFile(file *model.Node, symbols []*model.Node) {
 			if s.Name == "__iter__" || s.Name == "__next__" || (lang == "rust" && s.Name == "next" && strings.Contains(sig, "Option<")) {
 				add("iterator")
 			}
-			if has(s.Modifiers, "property") {
+			if slices.Contains(s.Modifiers, "property") {
 				add("property")
 			}
 			if isTest(s) {
 				add("test")
 			}
-			if s.Kind.IsCallable() && has(s.Calls, s.Name) && selfCall(s) {
+			if s.Kind.IsCallable() && slices.Contains(s.Calls, s.Name) && selfCall(s) {
 				add("recursion")
 			}
 			// builder: method returning self
-			if s.Kind == model.KindMethod && (strings.HasSuffix(sig, "-> Self") || strings.HasSuffix(sig, "-> &mut Self") || strings.Contains(body, "return self\n") || strings.HasSuffix(strings.TrimSpace(body), "return self") || regexp.MustCompile(`return \*this;`).MatchString(body)) && !has(s.Modifiers, "static") && s.Name != "new" {
+			if s.Kind == model.KindMethod && (strings.HasSuffix(sig, "-> Self") || strings.HasSuffix(sig, "-> &mut Self") || strings.Contains(body, "return self\n") || strings.HasSuffix(strings.TrimSpace(body), "return self") || regexp.MustCompile(`return \*this;`).MatchString(body)) && !slices.Contains(s.Modifiers, "static") && s.Name != "new" {
 				add("builder")
 			}
 			// error handling
@@ -217,7 +218,7 @@ func DetectFile(file *model.Node, symbols []*model.Node) {
 					add("interface")
 				}
 				for _, k := range kids {
-					if has(k.Modifiers, "destructor") && !strings.Contains(k.Signature, "= default") {
+					if slices.Contains(k.Modifiers, "destructor") && !strings.Contains(k.Signature, "= default") {
 						add("raii")
 					}
 					if k.Name == "__enter__" {
@@ -226,7 +227,7 @@ func DetectFile(file *model.Node, symbols []*model.Node) {
 					if k.Name == "__iter__" {
 						add("iterator")
 					}
-					if lk := strings.ToLower(k.Name); (lk == "instance" || lk == "get_instance" || lk == "getinstance") && (has(k.Modifiers, "static") || has(k.Modifiers, "classmethod")) {
+					if lk := strings.ToLower(k.Name); (lk == "instance" || lk == "get_instance" || lk == "getinstance") && (slices.Contains(k.Modifiers, "static") || slices.Contains(k.Modifiers, "classmethod")) {
 						add("singleton")
 					}
 				}
@@ -249,17 +250,17 @@ func DetectFile(file *model.Node, symbols []*model.Node) {
 					add("pimpl")
 				}
 			}
-			if hasPrefix(s.Attrs, "@dataclass") || hasPrefix(s.Attrs, "@attr") || has(s.Bases, "NamedTuple") || has(s.Bases, "BaseModel") || has(s.Bases, "TypedDict") {
+			if hasPrefix(s.Attrs, "@dataclass") || hasPrefix(s.Attrs, "@attr") || slices.Contains(s.Bases, "NamedTuple") || slices.Contains(s.Bases, "BaseModel") || slices.Contains(s.Bases, "TypedDict") {
 				add("data-class")
 			}
-			if lang == "rust" && (s.Kind == model.KindStruct || s.Kind == model.KindEnum) && (has(s.Bases, "Clone") || has(s.Bases, "Copy")) && (has(s.Bases, "Debug") || has(s.Bases, "PartialEq")) {
+			if lang == "rust" && (s.Kind == model.KindStruct || s.Kind == model.KindEnum) && (slices.Contains(s.Bases, "Clone") || slices.Contains(s.Bases, "Copy")) && (slices.Contains(s.Bases, "Debug") || slices.Contains(s.Bases, "PartialEq")) {
 				add("data-class")
 			}
 			if lang == "c" && s.Kind == model.KindStruct && len(children[s.ID]) == 0 {
 				add("data-class")
 			}
 		}
-		if has(s.Modifiers, "template") || (lang == "rust" && regexp.MustCompile(`^(pub(\([^)]*\))?\s+)?(fn|struct|enum|trait|impl)\s*\w*\s*<`).MatchString(sig)) ||
+		if slices.Contains(s.Modifiers, "template") || (lang == "rust" && regexp.MustCompile(`^(pub(\([^)]*\))?\s+)?(fn|struct|enum|trait|impl)\s*\w*\s*<`).MatchString(sig)) ||
 			(lang == "go" && regexp.MustCompile(`^(func( \([^)]*\))? \w+|type \w+)\[`).MatchString(sig)) ||
 			(lang == "python" && (strings.Contains(sig, "Generic[") || strings.Contains(sig, "[T]"))) {
 			add("generics")
@@ -285,9 +286,9 @@ func DetectFile(file *model.Node, symbols []*model.Node) {
 				add("callbacks")
 			}
 		}
-		s.Patterns = dedupe(append(s.Patterns, tags...))
+		s.Patterns = model.Dedupe(append(s.Patterns, tags...))
 	}
-	file.Patterns = dedupe(file.Patterns)
+	file.Patterns = model.Dedupe(file.Patterns)
 }
 
 func isTest(s *model.Node) bool {
@@ -311,11 +312,11 @@ func isTest(s *model.Node) bool {
 
 func isInterface(s *model.Node, kids []*model.Node) bool {
 	if s.Lang == "python" {
-		if has(s.Bases, "ABC") || has(s.Bases, "ABCMeta") || has(s.Bases, "Protocol") {
+		if slices.Contains(s.Bases, "ABC") || slices.Contains(s.Bases, "ABCMeta") || slices.Contains(s.Bases, "Protocol") {
 			return true
 		}
 		for _, k := range kids {
-			if has(k.Modifiers, "abstract") {
+			if slices.Contains(k.Modifiers, "abstract") {
 				return true
 			}
 		}
@@ -324,11 +325,11 @@ func isInterface(s *model.Node, kids []*model.Node) bool {
 	pure, methods := 0, 0
 	for _, k := range kids {
 		if k.Kind == model.KindMethod || k.Kind == model.KindDeclaration {
-			if has(k.Modifiers, "destructor") || has(k.Modifiers, "constructor") {
+			if slices.Contains(k.Modifiers, "destructor") || slices.Contains(k.Modifiers, "constructor") {
 				continue
 			}
 			methods++
-			if has(k.Modifiers, "pure-virtual") {
+			if slices.Contains(k.Modifiers, "pure-virtual") {
 				pure++
 			}
 		}
@@ -372,15 +373,6 @@ func paramsOf(sig string) string {
 	return sig[i:]
 }
 
-func has(l []string, s string) bool {
-	for _, x := range l {
-		if x == s {
-			return true
-		}
-	}
-	return false
-}
-
 func hasPrefix(l []string, p string) bool {
 	for _, x := range l {
 		if strings.HasPrefix(x, p) {
@@ -397,18 +389,6 @@ func containsAny(s string, subs ...string) bool {
 		}
 	}
 	return false
-}
-
-func dedupe(l []string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, s := range l {
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 // selfCall checks that a call to the node's own name is direct (plain call,

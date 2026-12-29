@@ -144,9 +144,9 @@ func TestBenchmark(t *testing.T) {
 	toolTok, readTok := 0, 0
 	for fn := range truthCallees {
 		n, _ := e.st.Get(fn)
-		toolTok += EstimateTokens(e.Context(nil, fn, 1500))
+		toolTok += EstimateTokens(e.Context(context.Background(), nil, fn, 1500))
 		files := map[string]bool{n.Path: true}
-		for _, c := range e.callers([]*model.Node{n}, 50) {
+		for _, c := range e.callers(e.lookup(context.Background()), []*model.Node{n}, 50) {
 			files[c.Path] = true
 		}
 		for _, r := range e.resolveCalls(n, n.Calls) {
@@ -197,9 +197,9 @@ func TestTokenSavingsSelf(t *testing.T) {
 	for i := 0; i < len(picked); i += step {
 		f := picked[i]
 		n++
-		toolTok += EstimateTokens(e.Context(nil, f.ID, 1500))
+		toolTok += EstimateTokens(e.Context(context.Background(), nil, f.ID, 1500))
 		files := map[string]bool{f.Path: true}
-		for _, c := range e.callers([]*model.Node{f}, 50) {
+		for _, c := range e.callers(e.lookup(context.Background()), []*model.Node{f}, 50) {
 			files[c.Path] = true
 		}
 		for _, r := range e.resolveCalls(f, f.Calls) {

@@ -1,15 +1,18 @@
 package query
 
 import (
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/astartes/astartes/internal/model"
 	"github.com/astartes/astartes/internal/parser"
+	"github.com/astartes/astartes/internal/store"
 )
 
 // Call resolution. Calls are recorded as "name" (receiver unknown, e.g.
@@ -76,7 +79,7 @@ var goModule = regexp.MustCompile(`(?m)^module\s+"?([^\s"]+)`)
 
 // callers returns the symbols that call any of targets, honouring call
 // qualifiers.
-func (e *Engine) callers(targets []*model.Node, limit int) []*model.Node {
+func (e *Engine) callers(q *lookup, targets []*model.Node, limit int) []*model.Node {
 	byName := map[string][]*model.Node{}
 	var names []string
 	for _, t := range targets {
@@ -86,22 +89,26 @@ func (e *Engine) callers(targets []*model.Node, limit int) []*model.Node {
 		}
 		byName[tok] = append(byName[tok], t)
 	}
+	member := map[string]bool{}
+	for _, t := range targets {
+		member[t.ID] = e.isMember(t)
+	}
 	sites, _ := e.st.CallSites(names)
+	shape := e.callShape()
 	srcs := map[string]bool{}
-	var ids []string
 	for _, c := range sites {
 		if srcs[c.Src] {
 			continue
 		}
 		for _, t := range byName[c.Callee] {
-			if e.qualMatch(c.Qual, t) {
+			if shape.reaches(c, t, member[t.ID]) && e.qualMatch(c.Qual, t) {
 				srcs[c.Src] = true
-				ids = append(ids, c.Src)
 				break
 			}
 		}
 	}
-	nodes, _ := e.st.GetMany(ids)
+	e.checkCallers(q, srcs, names, targets)
+	nodes, _ := e.st.GetMany(slices.Collect(maps.Keys(srcs)))
 	out := make([]*model.Node, 0, len(nodes))
 	for _, n := range nodes {
 		// a caller in another language cannot call this symbol
@@ -115,6 +122,115 @@ func (e *Engine) callers(targets []*model.Node, limit int) []*model.Node {
 		out = out[:limit]
 	}
 	return out
+}
+
+// callShape decides which symbols the form of a call can mean. It is made for
+// one query and remembers what it read from files.
+type callShape struct {
+	e       *Engine
+	pkgs    map[string]string // declared Go package name by file
+	imports map[string]string // import path of a Go package by directory
+}
+
+func (e *Engine) callShape() *callShape {
+	return &callShape{e: e, pkgs: map[string]string{}, imports: map[string]string{}}
+}
+
+// reaches reports whether a call written like c can mean t: x.f() is a member
+// (in Python, x may also be a module), f() is one only in C++, and in Go f()
+// stays inside the package. Whether a qualifier fits is up to qualMatch.
+func (cs *callShape) reaches(c store.CallSite, t *model.Node, member bool) bool {
+	switch {
+	case c.Recv:
+		if member || t.Lang == "python" {
+			return true
+		}
+		// The parser guesses package names from import paths. If the guess is
+		// wrong, pkg.F() looks like a method call.
+		return t.Lang == "go" && c.Qual == "" && slices.Contains(t.Modifiers, "exported") &&
+			cs.pkg(t) != parser.GoPackageName(cs.importPath(t)) && cs.importsPkg(c.Path, t, false)
+	case c.Qual != "":
+		return true
+	case t.Lang == "go":
+		return !member && (path.Dir(c.Path) == path.Dir(t.Path) || slices.Contains(t.Modifiers, "exported") && cs.importsPkg(c.Path, t, true))
+	case t.Lang == "python" || t.Lang == "rust":
+		return !member
+	}
+	return true
+}
+
+// pkg is the package name in the file of Go symbol t.
+func (cs *callShape) pkg(t *model.Node) string {
+	name, ok := cs.pkgs[t.Path]
+	if !ok {
+		if b, err := os.ReadFile(cs.e.abs(t.Path)); err == nil {
+			if m := goPackageClause.FindSubmatch(b); m != nil {
+				name = string(m[1])
+			}
+		}
+		cs.pkgs[t.Path] = name
+	}
+	return name
+}
+
+func (cs *callShape) importPath(t *model.Node) string {
+	dir := path.Dir(t.Path)
+	imp, ok := cs.imports[dir]
+	if !ok {
+		imp = cs.e.goImportPath(dir)
+		cs.imports[dir] = imp
+	}
+	return imp
+}
+
+// importsPkg reports whether a file imports the package of Go symbol t, with
+// dot only as import . "path".
+func (cs *callShape) importsPkg(file string, t *model.Node, dot bool) bool {
+	f, _ := cs.e.st.Get(parser.FileID(file))
+	if f == nil || !slices.Contains(f.Imports, cs.importPath(t)) {
+		return false
+	}
+	if !dot {
+		return true
+	}
+	b, err := os.ReadFile(cs.e.abs(file))
+	if err != nil {
+		return false
+	}
+	for _, m := range goDotImport.FindAllSubmatch(b, -1) {
+		if string(m[1]) == cs.importPath(t) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	goPackageClause = regexp.MustCompile(`(?m)^package\s+(\w+)`)
+	goDotImport     = regexp.MustCompile("(?m)^\\s*(?:import\\s*\\(?\\s*)?\\.\\s*[\"`]([^\"`\\n]+)[\"`]")
+)
+
+func (e *Engine) abs(rel string) string {
+	return filepath.Join(e.ix.Root(), filepath.FromSlash(rel))
+}
+
+// goImportPath returns the path under which a directory is imported. Without
+// a go.mod it is the directory itself.
+func (e *Engine) goImportPath(dir string) string {
+	for d := dir; ; d = path.Dir(d) {
+		if b, err := os.ReadFile(e.abs(path.Join(d, "go.mod"))); err == nil {
+			if m := goModule.FindSubmatch(b); m != nil {
+				rel := strings.TrimPrefix(strings.TrimPrefix(dir, d), "/")
+				if d == "." {
+					rel = dir
+				}
+				return path.Join(string(m[1]), rel)
+			}
+		}
+		if d == "." || d == "/" {
+			return dir
+		}
+	}
 }
 
 // resolveCalls maps recorded calls of from to candidate definitions, best
