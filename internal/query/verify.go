@@ -78,6 +78,10 @@ func (e *Engine) Verify(ctx context.Context, sess *Session, since string) string
 		changedFiles[f] = true
 	}
 
+	if p := e.partlyParsed(changedFiles); len(p) > 0 {
+		info = append(info, "  only partly parsed, problems there may be missed: "+capStr(p, 10))
+	}
+
 	// 1. dangling references to removed symbols
 	defined := map[string]bool{}
 	for _, c := range changes {

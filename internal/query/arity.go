@@ -198,6 +198,7 @@ func (e *Engine) arityIssues(ctx context.Context, sites []store.Site) ([]arityIs
 			continue
 		}
 		fits := false
+		var ranges [][2]int
 		var expect []string
 		var targets []*model.Node
 		for _, c := range cands {
@@ -225,6 +226,7 @@ func (e *Engine) arityIssues(ctx context.Context, sites []store.Site) ([]arityIs
 				break
 			}
 			targets = append(targets, t)
+			ranges = append(ranges, [2]int{lo, hi})
 			switch {
 			case hi < 0:
 				expect = append(expect, fmt.Sprintf("≥%d", lo))
@@ -236,6 +238,19 @@ func (e *Engine) arityIssues(ctx context.Context, sites []store.Site) ([]arityIs
 		}
 		if fits || len(targets) == 0 {
 			continue
+		}
+		if langGroup(from.Lang) == "c" {
+			n, ok := e.macroArgs(s)
+			if !ok {
+				continue
+			}
+			if n != s.NArgs {
+				if slices.ContainsFunc(ranges, func(r [2]int) bool { return n >= r[0] && (r[1] < 0 || n <= r[1]) }) ||
+					slices.ContainsFunc(targets, func(t *model.Node) bool { return e.declAccepts(t, n) }) {
+					continue
+				}
+				s.NArgs = n
+			}
 		}
 		target := targets[len(targets)-1]
 		sure, note, open := false, "", ""

@@ -54,6 +54,9 @@ type Occurrence struct {
 	TypeIdent, Macro bool
 	// Raw marks names in the arguments of a Rust macro, which are not parsed.
 	Raw bool
+	// Inactive marks a name in a branch of #if that was left out to parse the
+	// rest of the file, where it is unclear what the name is.
+	Inactive bool
 	// Key marks the key of a composite literal or a keyword argument.
 	Key bool
 	// Assigned marks an attribute that is assigned to (obj.name = x).
@@ -104,8 +107,7 @@ func (p *Parser) Scan(ctx context.Context, lang Lang, relPath string, src []byte
 		return nil, fmt.Errorf("unsupported language %q", lang)
 	}
 	p.p.SetLanguage(tl)
-	masked, macros := maskMacros(lang, src)
-	tree, err := p.p.ParseCtx(ctx, nil, masked)
+	tree, macros, hidden, err := p.parseTree(ctx, lang, src)
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +121,7 @@ func (p *Parser) Scan(ctx context.Context, lang Lang, relPath string, src []byte
 			s.occ = append(s.occ, Occurrence{Start: m[0] + t[0], End: m[0] + t[1], Line: 1 + bytes.Count(src[:m[0]+t[0]], []byte("\n")), Bound: -1})
 		}
 	}
+	s.hidden(hidden)
 	s.bind()
 	return &Scan{Symbols: w.out, Occurrences: s.occ, Imports: s.imports, Package: s.pkg}, nil
 }
