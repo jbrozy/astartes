@@ -186,6 +186,14 @@ func (e *Engine) arityIssues(ctx context.Context, sites []store.Site) ([]arityIs
 			continue // T(x) is a conversion / constructor
 		}
 		cands = fit
+		if from.Lang == "python" && !s.Recv && s.Qual == "" {
+			// a class of the same file hides those of other files
+			if i := slices.IndexFunc(cands, func(c *model.Node) bool {
+				return c.Kind == model.KindClass && c.Path == s.Path && c.QualName == c.Name
+			}); i >= 0 {
+				cands = cands[i : i+1]
+			}
+		}
 		if len(cands) == 0 || len(cands) > 4 {
 			continue
 		}
@@ -195,12 +203,13 @@ func (e *Engine) arityIssues(ctx context.Context, sites []store.Site) ([]arityIs
 		for _, c := range cands {
 			t := c
 			if c.Kind == model.KindClass && c.Lang == "python" {
-				inits, _ := e.st.FindByName(c.QualName+".__init__", false, 1)
-				if len(inits) == 0 {
+				members, _ := e.st.Children(c.ID)
+				i := slices.IndexFunc(members, func(m *model.Node) bool { return m.Name == "__init__" })
+				if i < 0 {
 					fits = true // dataclass / inherited __init__: unknown
 					break
 				}
-				t = inits[0]
+				t = members[i]
 			} else if !(c.Kind.IsCallable() || c.Kind == model.KindDeclaration || c.Kind == model.KindMacro) {
 				fits = true
 				break

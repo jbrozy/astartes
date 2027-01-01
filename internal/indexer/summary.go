@@ -3,6 +3,7 @@ package indexer
 import (
 	"fmt"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -136,7 +137,7 @@ func buildTree(root string, files []*model.Node) []*model.Node {
 		di := &dirInfo{langs: map[string]int{}}
 		dirs[d] = di
 		if d == "." {
-			di.node = &model.Node{ID: parser.RepoID, Kind: model.KindRepo, Name: path.Base(root), QualName: ".", Path: "."}
+			di.node = &model.Node{ID: parser.RepoID, Kind: model.KindRepo, Name: filepath.Base(root), QualName: ".", Path: "."}
 		} else {
 			parent := path.Dir(d)
 			di.node = &model.Node{ID: parser.DirID(d), ParentID: parser.DirID(parent), Kind: model.KindDir, Name: path.Base(d), QualName: d, Path: d}

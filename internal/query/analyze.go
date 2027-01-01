@@ -566,7 +566,10 @@ func paramTypes(sig string) ([]string, bool) {
 			p = p[:i] // default arguments only appear in declarations
 		}
 		p = strings.NewReplacer("*", " * ", "&", " & ", "[", " [", "]", "] ").Replace(p)
-		toks := strings.Fields(p)
+		// "struct T" and its typedef "T" are the same type
+		toks := slices.DeleteFunc(strings.Fields(p), func(t string) bool {
+			return t == "struct" || t == "enum" || t == "union" || t == "class"
+		})
 		if len(toks) > 1 {
 			last := toks[len(toks)-1]
 			if identRe.MatchString(last) && !typeWords[last] {
