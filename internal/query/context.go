@@ -2,9 +2,9 @@ package query
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -221,12 +221,11 @@ func (e *Engine) sourceLine(rel string, line int) string {
 }
 
 func (e *Engine) readLines(rel string, start, end int) []string {
-	f, err := os.Open(filepath.Join(e.ix.Root(), filepath.FromSlash(rel)))
+	src, err := e.ix.ReadFile(rel)
 	if err != nil {
 		return nil
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(src))
 	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
 	var out []string
 	for ln := 1; sc.Scan(); ln++ {

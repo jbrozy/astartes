@@ -62,11 +62,21 @@ Targets accept the ids the tools print (`src/a.py#Cls.method`, `file:src/a.py`, 
 astartes refactor Context.requestHeader -rename headerValue
 astartes refactor ParseInternalKey -params '$*, bool strict' -args '$*, false'   # add a parameter
 astartes refactor uv__cloexec -params '$2, $1' -args '$2, $1'                    # swap two
+astartes refactor -steps steps.json                                              # several as one
+astartes undo                                                                    # take the last one back
 ```
 
 `$1`, `$2` are the current parameters or arguments, `$*` all of them. One call changes the definition, declarations, overrides, imports and every call. Files are parsed again for exact positions, and each occurrence of the name is judged, by the language server if there is one: it means the target, something else, or it is uncertain (for example `x.size()` when the type of `x` is unknown and two types have a `size`).
 
 - **Nothing is changed if anything is uncertain.** The answer lists those places; the next call decides with `uncertain: "skip"`, `"change"` or a list of places. `dry_run` only shows what would change.
+- **Several refactorings can be one transaction** (`steps`; `-steps` takes a JSON list). They are worked out in memory, each on the result of the one before, and only the end result is checked. If a step cannot be done or the result has problems, no file is changed (`force` accepts the problems):
+
+  ```json
+  [{"target": "a.Load", "rename": "Fetch"},
+   {"target": "a.Fetch", "params": "$*, strict bool", "args": "$*, true"}]
+  ```
+- **All files are written or none.** A journal beside the index restores them if writing fails or the process dies; after a crash, the next start of ASTartes or the next refactoring does it. Files that were changed in the meantime are never overwritten.
+- **`undo` takes the last refactoring back,** whether it had one step or several, unless one of its files was edited since.
 - **Refused** are changes that cannot work: names already taken in the same scope, entry points, tests, operators, methods prescribed by a foreign trait or base class, calls that pass `*args` where a position is needed.
 - **Afterwards** it lists the changed places, mentions left in comments, strings and docs, and what `verify` finds.
 - **Not visible to it** are names that only matter at runtime: reflection, a Python command named after its function, or a foreign Go interface that happens to need the method. It adds a note where it can tell.
@@ -184,6 +194,7 @@ internal/store      SQLite (nodes, calls, callsites, bases, imports, refs,
                     patterns, FTS5) + in-memory vector index
 internal/query      lookups, type evaluation, analyses, context packing,
                     verify, session dedupe
+internal/txn        all-or-nothing writes of several files, undo
 internal/mcpserver  MCP tool definitions
 internal/config     astartes.json
 ```

@@ -44,6 +44,9 @@ type Engine struct {
 
 	servers *lsp.Manager // nil if not used
 	lspWait time.Duration
+
+	editing sync.Mutex        // held while a refactoring runs
+	base    map[string][]byte // in a fork: what the changed files were before
 }
 
 // New creates an engine.

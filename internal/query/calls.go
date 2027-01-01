@@ -2,7 +2,6 @@ package query
 
 import (
 	"maps"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -66,7 +65,7 @@ func (e *Engine) goPackage(n *model.Node) string {
 	}
 	e.rootOnce.Do(func() {
 		e.rootPkg = "."
-		if b, err := os.ReadFile(filepath.Join(e.ix.Root(), "go.mod")); err == nil {
+		if b, err := e.ix.ReadFile("go.mod"); err == nil {
 			if m := goModule.FindSubmatch(b); m != nil {
 				e.rootPkg = parser.GoPackageName(string(m[1]))
 			}
@@ -163,7 +162,7 @@ func (cs *callShape) reaches(c store.CallSite, t *model.Node, member bool) bool 
 func (cs *callShape) pkg(t *model.Node) string {
 	name, ok := cs.pkgs[t.Path]
 	if !ok {
-		if b, err := os.ReadFile(cs.e.abs(t.Path)); err == nil {
+		if b, err := cs.e.ix.ReadFile(t.Path); err == nil {
 			if m := goPackageClause.FindSubmatch(b); m != nil {
 				name = string(m[1])
 			}
@@ -193,7 +192,7 @@ func (cs *callShape) importsPkg(file string, t *model.Node, dot bool) bool {
 	if !dot {
 		return true
 	}
-	b, err := os.ReadFile(cs.e.abs(file))
+	b, err := cs.e.ix.ReadFile(file)
 	if err != nil {
 		return false
 	}
@@ -218,7 +217,7 @@ func (e *Engine) abs(rel string) string {
 // a go.mod it is the directory itself.
 func (e *Engine) goImportPath(dir string) string {
 	for d := dir; ; d = path.Dir(d) {
-		if b, err := os.ReadFile(e.abs(path.Join(d, "go.mod"))); err == nil {
+		if b, err := e.ix.ReadFile(path.Join(d, "go.mod")); err == nil {
 			if m := goModule.FindSubmatch(b); m != nil {
 				rel := strings.TrimPrefix(strings.TrimPrefix(dir, d), "/")
 				if d == "." {

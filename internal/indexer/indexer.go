@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -44,6 +45,7 @@ type Options struct {
 // Indexer maintains the index for one repository.
 type Indexer struct {
 	root  string
+	db    string // path of the database
 	st    *store.Store
 	emb   embed.Embedder
 	log   *log.Logger
@@ -56,6 +58,8 @@ type Indexer struct {
 
 	changes changeLog
 	langs   map[string]bool // enabled languages (empty = all)
+
+	over *overlay // nil except in a fork
 }
 
 func (ix *Indexer) langEnabled(l parser.Lang) bool {
@@ -105,7 +109,7 @@ func New(opts Options) (*Indexer, error) {
 	if err != nil {
 		return nil, err
 	}
-	ix := &Indexer{root: root, st: st, emb: opts.Embedder, log: opts.Logger, max: opts.MaxFileSize,
+	ix := &Indexer{root: root, db: opts.DBPath, st: st, emb: opts.Embedder, log: opts.Logger, max: opts.MaxFileSize,
 		ig: newIgnorer(root, opts.Ignore), ready: make(chan struct{}), langs: map[string]bool{}}
 	for _, l := range opts.Languages {
 		ix.langs[strings.ToLower(l)] = true
@@ -131,8 +135,17 @@ func (ix *Indexer) Embedder() embed.Embedder { return ix.emb }
 // Root returns the absolute repository root.
 func (ix *Indexer) Root() string { return ix.root }
 
+// DBPath returns the path of the index database.
+func (ix *Indexer) DBPath() string { return ix.db }
+
 // Close closes the store.
-func (ix *Indexer) Close() error { return ix.st.Close() }
+func (ix *Indexer) Close() error {
+	err := ix.st.Close()
+	if ix.over != nil {
+		err = errors.Join(err, os.RemoveAll(ix.over.tmp))
+	}
+	return err
+}
 
 // MarkReady signals that the initial sync finished.
 func (ix *Indexer) markReady() { ix.once.Do(func() { close(ix.ready) }) }
@@ -295,15 +308,15 @@ func (ix *Indexer) SyncPaths(ctx context.Context, rels []string) (Report, error)
 	var gone []string
 	for _, rel := range rels {
 		abs := filepath.Join(ix.root, filepath.FromSlash(rel))
-		info, err := os.Stat(abs)
-		if err != nil || info.IsDir() {
+		info, err := ix.stat(rel)
+		if err != nil || info.dir {
 			if _, ok := stored[rel]; ok && err != nil {
 				gone = append(gone, rel)
 			}
 			continue
 		}
 		lang, ok := parser.DetectLang(rel, preferCPP)
-		if !ok || !ix.langEnabled(lang) || ix.ig.ignoredPath(rel, false) || info.Size() > ix.max {
+		if !ok || !ix.langEnabled(lang) || ix.ig.ignoredPath(rel, false) || info.size > ix.max {
 			continue
 		}
 		if strings.HasSuffix(rel, ".h") {
@@ -311,7 +324,7 @@ func (ix *Indexer) SyncPaths(ctx context.Context, rels []string) (Report, error)
 				lang = l
 			}
 		}
-		cands = append(cands, candidate{rel, abs, lang, info.ModTime().UnixNano(), info.Size()})
+		cands = append(cands, candidate{rel, abs, lang, info.mtime, info.size})
 	}
 	rep, err := ix.process(ctx, cands, stored, false)
 	if err != nil {
@@ -352,7 +365,7 @@ func (ix *Indexer) process(ctx context.Context, cands []candidate, stored map[st
 			rep.Unchanged++
 			continue
 		}
-		src, err := os.ReadFile(c.abs)
+		src, err := ix.ReadFile(c.rel)
 		if err != nil {
 			rep.Failed++
 			continue

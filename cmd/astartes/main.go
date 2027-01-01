@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -52,6 +53,10 @@ commands:
   context <target|task> [-budget N]
   refactor <target> [-rename NEW] [-args TPL] [-params TPL] [-dry] [-uncertain skip|change|path:line,...]
                                  rename a symbol or change its parameters and all calls; $1.. = current items, $* = all
+  refactor -steps FILE [-dry] [-force]
+                                 several refactorings as one, all or none; FILE (- = stdin) holds a JSON list of
+                                 {"target", "rename", "params", "args", "uncertain"}
+  undo                           take the last refactoring back
   verify [-since GITREF]         static checks on changes since the last index run (or a git ref)
   status
 
@@ -84,6 +89,8 @@ func main() {
 	argsT := fs.String("args", "", "argument template for refactor")
 	paramsT := fs.String("params", "", "parameter template for refactor")
 	dry := fs.Bool("dry", false, "preview a refactoring")
+	stepsF := fs.String("steps", "", "JSON file with several refactorings")
+	force := fs.Bool("force", false, "write steps although the result has problems")
 	uncertain := fs.String("uncertain", "", "what refactor does with uncertain sites")
 	args := parseInterspersed(fs, os.Args[2:])
 	arg := strings.Join(args, " ")
@@ -114,6 +121,15 @@ func main() {
 	defer stop()
 	eng := query.New(ix)
 	defer eng.UseLSP(cfg.LSP, logger)()
+
+	if note, err := eng.Recover(ctx); note != "" || err != nil {
+		if note != "" {
+			logger.Print(strings.TrimSpace(note))
+		}
+		if err != nil {
+			logger.Print(err)
+		}
+	}
 
 	if cmd == "serve" {
 		go func() {
@@ -179,7 +195,20 @@ func main() {
 		out = eng.Impact(ctx, arg, *depth)
 	case "context":
 		out = eng.Context(ctx, nil, arg, *budget)
+	case "undo":
+		out = eng.Undo(ctx)
 	case "refactor":
+		if *stepsF != "" {
+			if arg+*rename+*argsT+*paramsT+*uncertain != "" {
+				log.Fatal("-steps goes without a target and its flags")
+			}
+			steps, err := readSteps(*stepsF)
+			if err != nil {
+				log.Fatalf("steps: %v", err)
+			}
+			out = eng.RefactorSteps(ctx, nil, steps, *dry, *force)
+			break
+		}
 		o := query.RefactorOptions{Rename: *rename, DryRun: *dry, Uncertain: *uncertain}
 		fs.Visit(func(f *flag.Flag) { // an empty template is valid: no arguments
 			switch f.Name {
@@ -200,6 +229,33 @@ func main() {
 	if !strings.HasSuffix(out, "\n") {
 		fmt.Println()
 	}
+}
+
+// readSteps reads the refactorings of -steps.
+func readSteps(file string) ([]query.Step, error) {
+	in := io.Reader(os.Stdin)
+	if file != "-" {
+		f, err := os.Open(file)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		in = f
+	}
+	var list []struct {
+		Target, Rename, Uncertain string
+		Params, Args              *string
+	}
+	d := json.NewDecoder(in)
+	d.DisallowUnknownFields()
+	if err := d.Decode(&list); err != nil {
+		return nil, err
+	}
+	var steps []query.Step
+	for _, s := range list {
+		steps = append(steps, query.Step{Target: s.Target, RefactorOptions: query.RefactorOptions{Rename: s.Rename, Params: s.Params, Args: s.Args, Uncertain: s.Uncertain}})
+	}
+	return steps, nil
 }
 
 // parseInterspersed lets flags appear before or after positional args.

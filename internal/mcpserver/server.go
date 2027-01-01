@@ -93,19 +93,46 @@ func New(ix *indexer.Indexer, eng *query.Engine, defaultMaxTokens int) *mcp.Serv
 			return eng.References(ctx, in.Name, in.Path, in.Limit)
 		})
 
+	type stepIn struct {
+		Target    string  `json:"target"`
+		Rename    string  `json:"rename,omitempty"`
+		Params    *string `json:"params,omitempty"`
+		Args      *string `json:"args,omitempty"`
+		Uncertain string  `json:"uncertain,omitempty"`
+	}
 	type refactorIn struct {
-		Target    string  `json:"target" jsonschema:"symbol name or id"`
+		Target    string  `json:"target,omitempty" jsonschema:"symbol name or id"`
 		Rename    string  `json:"rename,omitempty" jsonschema:"new name"`
 		Params    *string `json:"params,omitempty" jsonschema:"new parameter list; $1 $2 are the current parameters, $* all of them: \"$*, strict bool\""`
 		Args      *string `json:"args,omitempty" jsonschema:"new arguments of every call: \"$*, false\", \"$2, $1\""`
 		Uncertain string  `json:"uncertain,omitempty" jsonschema:"answer to a refusal: skip | change | what to change (path:line, ...)"`
 		DryRun    bool    `json:"dry_run,omitempty" jsonschema:"preview"`
+
+		Steps []stepIn `json:"steps,omitempty" jsonschema:"instead of target: several refactorings in order, all or none; name targets as they are after the steps before"`
+		Force bool     `json:"force,omitempty" jsonschema:"write steps although the result has problems"`
+		Undo  bool     `json:"undo,omitempty" jsonschema:"only this: take the last refactoring back"`
 	}
 	tool(sv, &mcp.Tool{Name: "refactor", Annotations: &mcp.ToolAnnotations{Title: "Refactor"},
 		Description: "Rename a function, method, type or macro, or change its parameters (add, remove, reorder), in all files at once: definition, declarations, overrides, imports and every call. Use it instead of editing each place. Changes nothing and lists the sites if any is ambiguous."},
 		func(refactorIn) int { return 0 },
 		func(ctx context.Context, in refactorIn) string {
 			ix.Sync(ctx)
+			switch single := in.Target != "" || in.Rename != "" || in.Params != nil || in.Args != nil || in.Uncertain != ""; {
+			case in.Undo && (single || len(in.Steps) > 0 || in.DryRun || in.Force):
+				return "error: undo goes alone\n"
+			case in.Undo:
+				return eng.Undo(ctx)
+			case len(in.Steps) > 0 && single:
+				return "error: pass either steps or a target with its change, not both\n"
+			case len(in.Steps) > 0:
+				var steps []query.Step
+				for _, s := range in.Steps {
+					steps = append(steps, query.Step{Target: s.Target, RefactorOptions: query.RefactorOptions{Rename: s.Rename, Params: s.Params, Args: s.Args, Uncertain: s.Uncertain}})
+				}
+				return eng.RefactorSteps(ctx, sv.sess, steps, in.DryRun, in.Force)
+			case in.Target == "":
+				return "error: pass target, steps or undo\n"
+			}
 			return eng.Refactor(ctx, sv.sess, in.Target, query.RefactorOptions{Rename: in.Rename, Params: in.Params, Args: in.Args,
 				DryRun: in.DryRun, Uncertain: in.Uncertain})
 		})
