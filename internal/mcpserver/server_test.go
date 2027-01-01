@@ -110,4 +110,25 @@ func TestTools(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(root, "a.go")); !strings.Contains(string(got), "return Sum(1, 2, 0)") {
 		t.Errorf("file not changed:\n%s", got)
 	}
+
+	steps := []args{{"target": "late", "rename": "soon"}, {"target": "soon", "params": "n int", "args": "1"}}
+	for _, x := range []struct {
+		in   args
+		want string
+	}{
+		{args{"steps": steps, "target": "Sum"}, "not both"},
+		{args{"steps": steps, "undo": true}, "undo goes alone"},
+		{args{}, "pass target, steps or undo"},
+		{args{"steps": steps, "dry_run": true}, "preview, nothing changed"},
+		{args{"steps": steps}, "changed 1 files in 2 steps"},
+		{args{"undo": true}, "undone: 2 steps"},
+		{args{"undo": true}, "nothing to undo"},
+	} {
+		if out := call("refactor", x.in); !strings.Contains(out, x.want) {
+			t.Errorf("refactor %v: missing %q in:\n%s", x.in, x.want, out)
+		}
+	}
+	if got, _ := os.ReadFile(filepath.Join(root, "new.go")); !strings.Contains(string(got), "func late() int") {
+		t.Errorf("not undone:\n%s", got)
+	}
 }

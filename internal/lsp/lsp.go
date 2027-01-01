@@ -124,6 +124,7 @@ type server struct {
 	known   map[string]*answers // by path, until any file changes
 	docs    sync.Mutex
 	open    map[string]*doc
+	overlay map[string][]byte // files that the server sees with other content than on disk
 	tick    int
 }
 
@@ -426,14 +427,15 @@ func section(v any, path string) any {
 // Definitions returns where the names at the given places are defined, by path
 // and offset. Places the server has no answer for are absent. When ctx ends,
 // it returns what is known so far together with an error; a server that is
-// still loading goes on in the background.
-func (m *Manager) Definitions(ctx context.Context, lang string, files []File) (map[string]map[int][]Location, error) {
+// still loading goes on in the background. Overlay is the content of files that
+// differ from the disk.
+func (m *Manager) Definitions(ctx context.Context, lang string, files []File, overlay map[string][]byte) (map[string]map[int][]Location, error) {
 	for {
 		s, err := m.server(lang)
 		if err != nil {
 			return nil, err
 		}
-		if out, err := s.definitions(ctx, files); err != errStopped {
+		if out, err := s.definitions(ctx, files, overlay); err != errStopped {
 			return out, err
 		}
 	}
@@ -443,7 +445,7 @@ func (m *Manager) Definitions(ctx context.Context, lang string, files []File) (m
 // asked. A new one can answer.
 var errStopped = errors.New("stopped")
 
-func (s *server) definitions(ctx context.Context, files []File) (map[string]map[int][]Location, error) {
+func (s *server) definitions(ctx context.Context, files []File, overlay map[string][]byte) (map[string]map[int][]Location, error) {
 	select {
 	case <-s.ready:
 	case <-ctx.Done():
@@ -467,12 +469,15 @@ func (s *server) definitions(ctx context.Context, files []File) (map[string]map[
 		return nil, errStopped
 	}
 	defer s.evict()
+	if err := s.show(overlay); err != nil {
+		return nil, fmt.Errorf("%s: %w", s.spec.name, err)
+	}
 
 	out := map[string]map[int][]Location{}
 	var mu sync.Mutex
 	var failed error
 	asked := false
-	conv := &texts{s: s, src: map[string][]byte{}}
+	conv := &texts{s: s, src: maps.Clone(s.overlay)}
 	for _, f := range files {
 		conv.src[f.Path] = f.Src
 	}
@@ -752,6 +757,41 @@ func (s *server) sync(f File) (uri string, err error) {
 	return uri, err
 }
 
+// show makes the server see the overlay instead of the previous one. All its
+// files stay open, as the server reads the others from disk.
+func (s *server) show(overlay map[string][]byte) error {
+	next := map[string][]byte{}
+	for p, src := range overlay {
+		if group(languageID(p)) == s.lang {
+			next[p] = src
+		}
+	}
+	if !maps.EqualFunc(s.overlay, next, bytes.Equal) {
+		clear(s.known) // the definitions may be elsewhere now
+	}
+	s.docs.Lock()
+	for p := range s.overlay {
+		if _, ok := next[p]; !ok && s.open[p] != nil {
+			s.close(p)
+		}
+	}
+	s.overlay = next
+	s.docs.Unlock()
+	for p, src := range next {
+		if _, err := s.sync(File{Path: p, Src: src}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func group(id string) string {
+	if id == "cpp" {
+		return "c"
+	}
+	return id
+}
+
 func (s *server) close(p string) {
 	delete(s.open, p)
 	s.conn.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{
@@ -764,7 +804,9 @@ func (s *server) evict() {
 	defer s.docs.Unlock()
 	var paths []string
 	for p := range s.open {
-		paths = append(paths, p)
+		if _, ok := s.overlay[p]; !ok {
+			paths = append(paths, p)
+		}
 	}
 	sort.Slice(paths, func(i, j int) bool { return s.open[paths[i]].used < s.open[paths[j]].used })
 	for _, p := range paths[:max(0, len(paths)-maxOpen)] {

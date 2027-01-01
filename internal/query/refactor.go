@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"go/format"
-	"os"
 	"os/exec"
 	"path"
 	"regexp"
@@ -17,6 +16,7 @@ import (
 	"github.com/astartes/astartes/internal/lsp"
 	"github.com/astartes/astartes/internal/model"
 	"github.com/astartes/astartes/internal/parser"
+	"github.com/astartes/astartes/internal/txn"
 )
 
 // Refactoring: rename a symbol or change its parameters together with every
@@ -97,26 +97,28 @@ type refactoring struct {
 	isType, isMacro, isMethod, nested, local bool
 }
 
-// Refactor applies (or previews) a change to a symbol and all its uses.
-func (e *Engine) Refactor(ctx context.Context, sess *Session, target string, o RefactorOptions) string {
+// refactor does one refactoring and reports it. If done is false, it changed
+// nothing and the text says why.
+func (e *Engine) refactor(ctx context.Context, target string, o RefactorOptions) (out string, r *refactoring, done bool) {
 	if o.Rename == "" && o.Args == nil && o.Params == nil {
-		return "error: nothing to do; pass rename, params or args"
+		return "error: nothing to do; pass rename, params or args", nil, false
 	}
-	r := &refactoring{e: e, p: parser.New(), opt: o, in: map[string]bool{}, byPath: map[string]*refFile{}}
+	r = &refactoring{e: e, p: parser.New(), opt: o, in: map[string]bool{}, byPath: map[string]*refFile{}}
 	defer r.p.Close()
 	if msg := r.find(target); msg != "" {
-		return msg
+		return msg, r, false
 	}
 	if err := r.load(ctx); err != nil {
-		return "error: " + err.Error()
+		return "error: " + err.Error(), r, false
 	}
 	if msg := r.checkNewName(ctx); msg != "" {
-		return msg
+		return msg, r, false
 	}
 	r.consult(ctx, nil)
 	sites, texts := r.judge(ctx)
 	r.addNotes()
-	return r.run(ctx, sess, sites, texts)
+	out, done = r.run(ctx, sites, texts)
+	return out, r, done
 }
 
 // ---- target ----
@@ -527,7 +529,7 @@ func (r *refactoring) scan(ctx context.Context) (*scanned, error) {
 		if r.only != nil && !r.only[n.Path] {
 			continue
 		}
-		src, err := os.ReadFile(r.abs(n.Path))
+		src, err := r.e.ix.ReadFile(n.Path)
 		if err != nil {
 			return nil, err
 		}
@@ -635,7 +637,7 @@ func (r *refactoring) file(p string) *refFile {
 		return f
 	}
 	var f *refFile
-	if src, err := os.ReadFile(r.abs(p)); err == nil {
+	if src, err := r.e.ix.ReadFile(p); err == nil {
 		if s, err := r.p.Scan(context.Background(), parser.Lang(r.lang), p, src, r.name); err == nil {
 			f = &refFile{path: p, src: src, scan: s}
 		}
@@ -718,7 +720,7 @@ func (r *refactoring) pasted() []*refSite {
 	}
 	var out []*refSite
 	for _, p := range r.paths {
-		src, err := os.ReadFile(r.abs(p))
+		src, err := r.e.ix.ReadFile(p)
 		if err != nil || !bytes.Contains(src, []byte("##")) {
 			continue
 		}
@@ -1599,7 +1601,7 @@ func (r *refactoring) rsCrateName(dir string) string {
 	if path.Base(dir) == "src" {
 		dir = path.Dir(dir)
 	}
-	b, err := os.ReadFile(r.abs(path.Join(dir, "Cargo.toml")))
+	b, err := r.e.ix.ReadFile(path.Join(dir, "Cargo.toml"))
 	if m := cargoName.FindSubmatch(b); err == nil && m != nil {
 		return strings.ReplaceAll(string(m[1]), "-", "_")
 	}
@@ -1841,7 +1843,7 @@ func (r *refactoring) checkNewName(ctx context.Context) string {
 		if !inScope {
 			continue
 		}
-		src, err := os.ReadFile(r.abs(p))
+		src, err := r.e.ix.ReadFile(p)
 		if err != nil || !bytes.Contains(src, []byte(to)) {
 			continue
 		}
@@ -2158,7 +2160,7 @@ func (r *refactoring) edits(sites []*refSite) map[*refFile][]edit {
 	return out
 }
 
-func (r *refactoring) run(ctx context.Context, sess *Session, sites, texts []*refSite) string {
+func (r *refactoring) run(ctx context.Context, sites, texts []*refSite) (out string, done bool) {
 	var values []string
 	all := sites
 	sites = nil
@@ -2182,7 +2184,7 @@ func (r *refactoring) run(ctx context.Context, sess *Session, sites, texts []*re
 	if r.opt.Params != nil {
 		for _, s := range sites {
 			if l := s.occ.Params; s.occ.Role == parser.RoleDef && s.v == yes && l != nil && len(l.Items) < maxRef(*r.opt.Params) {
-				return fmt.Sprintf("nothing changed: params uses $%d, but %s has %d parameters\n", maxRef(*r.opt.Params), s.loc(), len(l.Items))
+				return fmt.Sprintf("nothing changed: params uses $%d, but %s has %d parameters\n", maxRef(*r.opt.Params), s.loc(), len(l.Items)), false
 			}
 		}
 	}
@@ -2199,13 +2201,13 @@ func (r *refactoring) run(ctx context.Context, sess *Session, sites, texts []*re
 					case hasDefault:
 						optional = p
 					case optional != "" && p != "" && p != "/" && !strings.Contains(p, "..."):
-						return fmt.Sprintf("nothing changed: at %s %q would follow %q, which has a default\n", s.loc(), p, optional)
+						return fmt.Sprintf("nothing changed: at %s %q would follow %q, which has a default\n", s.loc(), p, optional), false
 					}
 					if i == len(ps)-1 {
 						break
 					}
 					if strings.HasPrefix(p, "**") || r.lang != "python" && strings.Contains(p, "...") && strings.TrimSpace(ps[i+1]) != "" {
-						return fmt.Sprintf("nothing changed: at %s the variadic parameter %q must stay last\n", s.loc(), p)
+						return fmt.Sprintf("nothing changed: at %s the variadic parameter %q must stay last\n", s.loc(), p), false
 					}
 				}
 			}
@@ -2242,15 +2244,15 @@ func (r *refactoring) run(ctx context.Context, sess *Session, sites, texts []*re
 			r.listChanges(&b, sure)
 		}
 		listOpen(&b, "uncertain:", open)
-		return b.String()
+		return b.String(), false
 	}
 	edits := r.edits(append(sure, picked(texts)...))
 	if len(edits) == 0 {
-		return "nothing changed: no site matches\n"
+		return "nothing changed: no site matches\n", false
 	}
-	files, err := r.write(edits)
+	files, err := r.write(ctx, edits)
 	if err != nil {
-		return "error: nothing changed: " + err.Error()
+		return failed(err), false
 	}
 	if _, err := r.e.ix.SyncPaths(ctx, files); err != nil {
 		fmt.Fprintf(&b, "warning: index not updated: %v\n", err)
@@ -2267,33 +2269,7 @@ func (r *refactoring) run(ctx context.Context, sess *Session, sites, texts []*re
 	for _, n := range r.notes {
 		b.WriteString("note: " + n + "\n")
 	}
-	final := r.opt.Rename
-	if final == "" {
-		final = r.name
-	}
-	if v := r.e.Verify(ctx, sess, ""); strings.Contains(v, "\nproblems (") {
-		v, _, _ = strings.Cut(v[strings.Index(v, "\nproblems (")+1:], "\ninfo:")
-		v, _, _ = strings.Cut(v, "\n"+possibleProblems) // uncertain calls are listed above
-		var bad []string
-		for _, l := range strings.Split(strings.TrimSpace(v), "\n")[1:] {
-			// other things with the old name were judged above
-			if strings.HasPrefix(l, "  import cycle") {
-				continue // no import was added
-			}
-			if i := strings.Index(l, " args) expects "); i >= 0 && !strings.Contains(l[:i], " "+strings.TrimSuffix(final, "!")+"(") {
-				continue // other calls are as they were
-			}
-			if r.opt.Rename == "" || !strings.HasPrefix(l, "  removed ") || !strings.Contains(l, " "+r.target.QualName+" ") {
-				bad = append(bad, l)
-			}
-		}
-		if len(bad) > 0 {
-			fmt.Fprintf(&b, "problems (%d):\n%s\n", len(bad), strings.Join(bad, "\n"))
-			return b.String()
-		}
-	}
-	b.WriteString("verify: no broken call sites or dangling references\n")
-	return b.String()
+	return b.String(), true
 }
 
 func picked(texts []*refSite) []*refSite {
@@ -2491,13 +2467,9 @@ func (r *refactoring) listTexts(ctx context.Context, b *strings.Builder, texts [
 	}
 }
 
-// write applies the edits to disk: all files or none.
-func (r *refactoring) write(edits map[*refFile][]edit) ([]string, error) {
-	type change struct {
-		f   *refFile
-		out []byte
-	}
-	var changes []change
+// write applies the edits to all files or none: on disk, or in the fork.
+func (r *refactoring) write(ctx context.Context, edits map[*refFile][]edit) ([]string, error) {
+	var changes []txn.File
 	for f, es := range edits {
 		out := []byte(applied(f.src, es, 0, len(f.src)))
 		if r.lang == "go" {
@@ -2508,27 +2480,26 @@ func (r *refactoring) write(edits map[*refFile][]edit) ([]string, error) {
 				}
 			}
 		}
-		cur, err := os.ReadFile(r.abs(f.path))
-		if err != nil {
-			return nil, err
-		}
-		if !bytes.Equal(cur, f.src) {
-			return nil, fmt.Errorf("%s was modified in the meantime", f.path)
-		}
 		if !bytes.Equal(out, f.src) {
-			changes = append(changes, change{f, out})
+			changes = append(changes, txn.File{Path: f.path, Old: f.src, New: out})
 		}
 	}
+	if err := ctx.Err(); err != nil || len(changes) == 0 {
+		return nil, err
+	}
+	slices.SortFunc(changes, func(a, b txn.File) int { return strings.Compare(a.Path, b.Path) })
 	var files []string
-	for i, c := range changes {
-		if err := os.WriteFile(r.abs(c.f.path), c.out, 0o644); err != nil {
-			for _, d := range changes[:i+1] {
-				os.WriteFile(r.abs(d.f.path), d.f.src, 0o644)
-			}
-			return nil, err
-		}
-		files = append(files, c.f.path)
+	for _, c := range changes {
+		files = append(files, c.Path)
 	}
-	sort.Strings(files)
+	if !r.e.ix.Forked() {
+		return files, r.e.log().Commit(Step{r.target.ID, r.opt}.String(), changes)
+	}
+	for _, c := range changes {
+		if _, ok := r.e.base[c.Path]; !ok {
+			r.e.base[c.Path] = c.Old
+		}
+		r.e.ix.WriteFile(c.Path, c.New)
+	}
 	return files, nil
 }

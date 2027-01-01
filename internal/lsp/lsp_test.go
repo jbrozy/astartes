@@ -97,7 +97,7 @@ func ask(t *testing.T, mode string, timeout time.Duration) (*Manager, func() ([]
 	return m, func() ([]Location, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		out, err := m.Definitions(ctx, "go", []File{{Path: "a b.go", Src: src, Offsets: []int{off}}})
+		out, err := m.Definitions(ctx, "go", []File{{Path: "a b.go", Src: src, Offsets: []int{off}}}, nil)
 		return out["a b.go"][off], err
 	}
 }
@@ -154,7 +154,7 @@ func within(t *testing.T, what string, limit time.Duration, f func()) {
 func query(m *Manager, src string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_, err := m.Definitions(ctx, "go", []File{{Path: "x.go", Src: []byte(src), Offsets: []int{1}}})
+	_, err := m.Definitions(ctx, "go", []File{{Path: "x.go", Src: []byte(src), Offsets: []int{1}}}, nil)
 	return err
 }
 
@@ -214,10 +214,10 @@ func TestCrashesBetweenAnswersAreForgiven(t *testing.T) {
 }
 
 func TestDisabledAndMissing(t *testing.T) {
-	if _, err := New(Options{Root: t.TempDir(), Disable: []string{"cpp"}}).Definitions(context.Background(), "c", nil); err != ErrNone {
+	if _, err := New(Options{Root: t.TempDir(), Disable: []string{"cpp"}}).Definitions(context.Background(), "c", nil, nil); err != ErrNone {
 		t.Errorf("got %v", err)
 	}
-	if _, err := New(Options{Root: t.TempDir()}).Definitions(context.Background(), "cobol", nil); err != ErrNone {
+	if _, err := New(Options{Root: t.TempDir()}).Definitions(context.Background(), "cobol", nil, nil); err != ErrNone {
 		t.Errorf("got %v", err)
 	}
 }
@@ -301,7 +301,7 @@ func TestRustRunsNothingOfTheRepository(t *testing.T) {
 	t.Cleanup(m.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if _, err := m.Definitions(ctx, "rust", []File{{Path: "src/main.rs", Src: []byte(src), Offsets: []int{strings.LastIndex(src, "target")}}}); err != nil {
+	if _, err := m.Definitions(ctx, "rust", []File{{Path: "src/main.rs", Src: []byte(src), Offsets: []int{strings.LastIndex(src, "target")}}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(2 * time.Second) // it goes on after it is ready

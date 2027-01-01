@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"log"
-	"os"
 	"path"
 	"slices"
 	"sort"
@@ -63,7 +62,7 @@ func (e *Engine) definitions(ctx context.Context, lang string, files []lsp.File,
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	out, err := e.servers.Definitions(ctx, langGroup(lang), files)
+	out, err := e.servers.Definitions(ctx, langGroup(lang), files, e.ix.Overlay())
 	if err == nil || errors.Is(err, lsp.ErrNone) {
 		return out, ""
 	}
@@ -260,7 +259,7 @@ func (e *Engine) calleesAt(q *lookup, sites []store.Site) []callee {
 		f := files[s.Path]
 		if f == nil {
 			n, _ := e.st.Get(parser.FileID(s.Path))
-			src, err := os.ReadFile(e.abs(s.Path))
+			src, err := e.ix.ReadFile(s.Path)
 			if n == nil || err != nil {
 				continue
 			}

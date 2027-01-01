@@ -12,6 +12,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/astartes/astartes/internal/parser"
+	"github.com/astartes/astartes/internal/txn"
 )
 
 // Watch keeps the index in sync with file system changes until ctx ends.
@@ -59,7 +60,7 @@ func (ix *Indexer) Watch(ctx context.Context, debounce time.Duration) error {
 				continue
 			}
 			rel = filepath.ToSlash(rel)
-			if strings.HasPrefix(rel, "..") || strings.HasPrefix(rel, ".astartes") {
+			if strings.HasPrefix(rel, "..") || strings.HasPrefix(rel, ".astartes") || strings.HasSuffix(rel, txn.Suffix) {
 				continue
 			}
 			if ev.Has(fsnotify.Create) {

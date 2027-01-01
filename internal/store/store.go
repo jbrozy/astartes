@@ -112,6 +112,12 @@ func Open(path string) (*Store, error) {
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
+// CopyTo writes a copy of the database to a new file.
+func (s *Store) CopyTo(path string) error {
+	_, err := s.db.Exec(`VACUUM INTO ?`, path)
+	return err
+}
+
 // Meta returns a meta value.
 func (s *Store) Meta(key string) string {
 	var v string
