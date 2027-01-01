@@ -40,20 +40,23 @@ func (s Step) String() string {
 
 // touched collects what the check of a refactoring has to look at.
 type touched struct {
-	names   map[string]bool // the names of the targets afterwards
+	params  map[string]bool // current names of targets whose parameters or arguments changed
 	renamed map[string]bool // qualified names that are gone on purpose
 }
 
 func (t *touched) add(r *refactoring) {
-	if t.names == nil {
-		t.names, t.renamed = map[string]bool{}, map[string]bool{}
+	if t.params == nil {
+		t.params, t.renamed = map[string]bool{}, map[string]bool{}
 	}
-	if r.opt.Rename == "" {
-		t.names[strings.TrimSuffix(r.name, "!")] = true
-		return
+	name := strings.TrimSuffix(r.name, "!")
+	changed := t.params[name] || r.opt.Params != nil || r.opt.Args != nil
+	if r.opt.Rename != "" {
+		name = r.opt.Rename
+		t.renamed[r.target.QualName] = true
 	}
-	t.names[strings.TrimSuffix(r.opt.Rename, "!")] = true
-	t.renamed[r.target.QualName] = true
+	if changed {
+		t.params[name] = true
+	}
 }
 
 func (e *Engine) log() *txn.Log { return txn.New(e.ix.Root(), e.ix.DBPath()+".refactor") }
@@ -145,11 +148,11 @@ func (e *Engine) RefactorSteps(ctx context.Context, sess *Session, steps []Step,
 	if len(steps) > 1 {
 		label = fmt.Sprintf("%d steps, from %s to %s", len(steps), steps[0], steps[len(steps)-1])
 	}
+	_, before := e.ix.Changes(0)
 	if err := e.log().Commit(label, files); err != nil {
 		return note + failed(err)
 	}
 	// the result is checked already: the next verify need not do it again
-	_, before := e.ix.Changes(0)
 	if _, err := e.ix.SyncPaths(ctx, paths); err != nil {
 		note += fmt.Sprintf("warning: index not updated: %v\n", err)
 	}
@@ -226,14 +229,23 @@ func (e *Engine) problems(ctx context.Context, sess *Session, t touched) []strin
 		}
 		if i := strings.Index(l, " args) expects "); i >= 0 {
 			call := l[:strings.LastIndex(l[:i], "(")]
-			if !t.names[call[strings.LastIndex(call, " ")+1:]] {
-				continue // other calls are as they were
+			if !t.params[call[strings.LastIndex(call, " ")+1:]] {
+				continue // the call was as wrong before
 			}
 		}
-		if f := strings.Fields(l); len(f) > 2 && f[0] == "removed" && t.renamed[f[2]] {
-			continue // other things with the old name were judged by the refactoring
+		if id, ok := strings.CutPrefix(l, "  params differ: "); ok {
+			id, _, _ = strings.Cut(id, " ")
+			if !t.params[id[strings.LastIndexAny(id, "#.:")+1:]] {
+				continue // the declaration was as wrong before
+			}
 		}
-		bad = append(bad, l)
+		gone := false // other things with the old name were judged by the refactoring
+		for q := range t.renamed {
+			gone = gone || strings.HasPrefix(l, "  removed ") && strings.Contains(l, " "+q+" ")
+		}
+		if !gone {
+			bad = append(bad, l)
+		}
 	}
 	return bad
 }

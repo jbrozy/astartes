@@ -35,9 +35,23 @@ var (
 // Suffix ends the names of the temporary files beside the changed ones.
 const Suffix = ".astartes-tmp"
 
-const lockWait = 10 * time.Second
+const (
+	lockWait = 10 * time.Second
+	busyWait = time.Second // for all files of a commit together
+)
 
 var replace = os.Rename // tests let it fail
+
+// rename replaces a file, and tries again until end if somebody uses it.
+func rename(from, to string, end time.Time) error {
+	for {
+		err := replace(from, to)
+		if err == nil || !busy(err) || time.Now().After(end) {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
 
 // Log commits changes below a root and remembers the last one.
 type Log struct {
@@ -132,12 +146,8 @@ func (l *Log) write(r record) (err error) {
 		if modes[i] = st.Mode().Perm(); modes[i]&0o200 == 0 {
 			return fmt.Errorf("%s is read-only", f.Path)
 		}
-		cur, err := os.ReadFile(l.abs(f.Path))
-		if err != nil {
+		if err := l.unmodified(f); err != nil {
 			return err
-		}
-		if !bytes.Equal(cur, f.Old) {
-			return fmt.Errorf("%s was modified in the meantime", f.Path)
 		}
 	}
 	data, err := json.Marshal(r)
@@ -162,8 +172,14 @@ func (l *Log) write(r record) (err error) {
 		}
 	}
 	dirs := map[string]bool{}
+	end := time.Now().Add(busyWait)
 	for _, f := range r.Files {
-		if err := replace(l.abs(f.Path)+Suffix, l.abs(f.Path)); err != nil {
+		// once more, as writing all the files took a while
+		err := l.unmodified(f)
+		if err == nil {
+			err = rename(l.abs(f.Path)+Suffix, l.abs(f.Path), end)
+		}
+		if err != nil {
 			_, back := l.recover()
 			return errors.Join(err, back)
 		}
@@ -173,6 +189,14 @@ func (l *Log) write(r record) (err error) {
 		syncDir(d)
 	}
 	return nil
+}
+
+func (l *Log) unmodified(f File) error {
+	cur, err := os.ReadFile(l.abs(f.Path))
+	if err == nil && !bytes.Equal(cur, f.Old) {
+		err = fmt.Errorf("%s was modified in the meantime", f.Path)
+	}
+	return err
 }
 
 // recover rolls back what the journal describes, if there is one. Files that
@@ -186,6 +210,7 @@ func (l *Log) recover() (restored []string, err error) {
 		return nil, err
 	}
 	var failed, edited []string
+	end := time.Now().Add(busyWait)
 	for _, f := range r.Files {
 		p := l.abs(f.Path)
 		os.Remove(p + Suffix)
@@ -202,7 +227,7 @@ func (l *Log) recover() (restored []string, err error) {
 				mode = st.Mode().Perm()
 			}
 			if err = writeSynced(p+Suffix, f.Old, mode); err == nil {
-				err = replace(p+Suffix, p)
+				err = rename(p+Suffix, p, end)
 			}
 			if err == nil {
 				restored = append(restored, f.Path)

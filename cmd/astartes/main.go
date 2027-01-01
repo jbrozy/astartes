@@ -123,7 +123,9 @@ func main() {
 	defer eng.UseLSP(cfg.LSP, logger)()
 
 	if note, err := eng.Recover(ctx); note != "" || err != nil {
-		logger.Print(strings.TrimSpace(note))
+		if note != "" {
+			logger.Print(strings.TrimSpace(note))
+		}
 		if err != nil {
 			logger.Print(err)
 		}

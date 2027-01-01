@@ -258,3 +258,36 @@ func TestLock(t *testing.T) {
 	}
 	check(t, root, "2 2 2")
 }
+
+// Writing many files takes a while. What is saved to one of them meanwhile
+// must survive.
+func TestEditWhileCommitting(t *testing.T) {
+	l, root, files := setup(t)
+	replaceWith(t, func(from, to string) error {
+		if filepath.Base(to) == "a.go" {
+			put(t, root, "d/c.go", "mine")
+		}
+		return os.Rename(from, to)
+	})
+	if err := l.Commit("x", files); err == nil || !strings.Contains(err.Error(), "d/c.go was modified") {
+		t.Errorf("error: %v", err)
+	}
+	check(t, root, "1 1 mine")
+}
+
+// Virus scanners and language servers keep files open for a moment, which
+// makes a rename fail on Windows.
+func TestBusyFileIsTriedAgain(t *testing.T) {
+	l, root, files := setup(t)
+	n := 0
+	replaceWith(t, func(from, to string) error {
+		if n++; n == 2 || n == 3 {
+			return errBusy
+		}
+		return os.Rename(from, to)
+	})
+	if err := l.Commit("x", files); err != nil {
+		t.Error(err)
+	}
+	check(t, root, "2 2 2")
+}

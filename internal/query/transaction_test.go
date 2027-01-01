@@ -127,3 +127,20 @@ func TestRefactorStepsByLanguageServer(t *testing.T) {
 	want(t, "steps", e.RefactorSteps(ctx, nil, steps, false, false), "changed 2 files in 3 steps")
 	e.has(t, repo{"b/b.go": "package b\n\nimport \"ex.org/m/a\"\n\nfunc g() int {\n\tx := a.Id(a.First{})\n\ty := a.Id(a.B{})\n\treturn x.Len() + y.Size()\n}\n"})
 }
+
+// Renaming does not break what was broken before.
+func TestRefactorStepsIgnoreOldProblems(t *testing.T) {
+	ctx := context.Background()
+	rename := []Step{{"fill", RefactorOptions{Rename: "pour"}}}
+	files := repo{
+		"a.h": "int fill(int a[], int n);\n",
+		"a.c": "#include \"a.h\"\nint fill(int *a, int n) { return n; }\nint g(void) { return fill(0); }\n",
+	}
+	e := indexed(t, files)
+	want(t, "rename", e.RefactorSteps(ctx, nil, rename, false, false), "changed 2 files")
+	// but it is checked where the parameters change, also if renamed later
+	e = indexed(t, files)
+	steps := append([]Step{{"fill", RefactorOptions{Params: ptr("$*, int z")}}}, rename...)
+	want(t, "params", e.RefactorSteps(ctx, nil, steps, false, false), "nothing changed", "pour(1 args) expects 3")
+	e.has(t, files)
+}

@@ -22,10 +22,27 @@ type overlaid struct {
 	mtime int64
 }
 
+// forkName starts the names of the directories of forks. They are deleted
+// after forkAge if the process was killed before it could do so.
+const (
+	forkName = "astartes-fork-"
+	forkAge  = 24 * time.Hour
+)
+
+func removeOldForks() {
+	dirs, _ := filepath.Glob(filepath.Join(os.TempDir(), forkName+"*"))
+	for _, d := range dirs {
+		if st, err := os.Stat(d); err == nil && time.Since(st.ModTime()) > forkAge {
+			os.RemoveAll(d)
+		}
+	}
+}
+
 // Fork returns a copy of the index in which files can be changed without
 // touching the disk. Close deletes it. It has no useful embeddings.
 func (ix *Indexer) Fork() (*Indexer, error) {
-	tmp, err := os.MkdirTemp("", "astartes-")
+	removeOldForks()
+	tmp, err := os.MkdirTemp("", forkName)
 	if err != nil {
 		return nil, err
 	}
