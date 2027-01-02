@@ -215,12 +215,17 @@ func entryLike(n *model.Node) bool {
 func (e *Engine) unused(prefix string) []string {
 	syms, _ := e.st.AllSymbols("")
 	totals, _ := e.st.RefTotals()
+	for k, n := range totals {
+		if name, ok := strings.CutPrefix(k, "cpp\x00"); ok {
+			totals["c\x00"+name] += n
+		}
+	}
 	defs := map[string]int{}
 	for _, s := range syms {
 		if s.Kind == model.KindImpl {
 			continue
 		}
-		defs[s.Lang+"\x00"+nameToken(s)]++
+		defs[langGroup(s.Lang)+"\x00"+nameToken(s)]++
 	}
 	// methods inside Rust trait impls are dispatched through the trait
 	implParents := map[string]bool{}
@@ -249,7 +254,7 @@ func (e *Engine) unused(prefix string) []string {
 			continue
 		}
 		tok := nameToken(s)
-		key := s.Lang + "\x00" + tok
+		key := langGroup(s.Lang) + "\x00" + tok // a header taken for C++ is used from C, too
 		if totals[key]-defs[key] > 0 {
 			if scope := privateScope(s); scope == "" || e.usedIn(s, tok, scope, syms) {
 				continue

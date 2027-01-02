@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 
@@ -33,7 +34,33 @@ func (w *walker) clike(container *sitter.Node, sc scope) {
 // location/doc (differs from n for templates). prefix is prepended to the
 // signature (template parameter lists).
 func (w *walker) cItem(n *sitter.Node, sc scope, outer *sitter.Node, prefix, access string) {
+	if w.broken {
+		// what looks like a declaration may be a statement of a function
+		// whose start was not recognised
+		switch t := n.Type(); {
+		case strings.HasPrefix(t, "preproc_"), t == "ERROR":
+		case t == "function_definition":
+			fd := findFuncDeclarator(n.ChildByFieldName("declarator"))
+			if fd == nil || slices.Contains(cKeywords, w.text(fd.ChildByFieldName("declarator"))) ||
+				slices.Contains(cKeywords, w.text(n.ChildByFieldName("type"))) {
+				return
+			}
+		default:
+			return
+		}
+	}
 	switch n.Type() {
+	case "ERROR":
+		if sc.kind != "" {
+			return
+		}
+		if int(n.EndPoint().Row-n.StartPoint().Row) >= partlyLines && !slices.Contains(w.file.Modifiers, PartlyParsed) {
+			w.file.Modifiers = append(w.file.Modifiers, PartlyParsed)
+		}
+		prev := w.broken
+		w.broken = true
+		defer func() { w.broken = prev }()
+		w.clikeChildren(n, sc, access)
 	case "preproc_ifdef", "preproc_if", "preproc_else", "preproc_elif", "preproc_elifdef":
 		w.clikeChildren(n, sc, access)
 	case "linkage_specification":
@@ -97,8 +124,10 @@ func (w *walker) cItem(n *sitter.Node, sc scope, outer *sitter.Node, prefix, acc
 		}
 		node := w.emit(sc, model.KindMacro, name, outer)
 		sig := "#define " + name + w.text(n.ChildByFieldName("parameters"))
-		if v := strings.TrimSpace(w.text(n.ChildByFieldName("value"))); v != "" && len(v) < 120 {
-			sig += " " + collapse(v)
+		if v := collapse(cComments.ReplaceAllString(w.text(n.ChildByFieldName("value")), " ")); len(v) >= 120 {
+			sig += " …"
+		} else if v != "" {
+			sig += " " + v
 		}
 		node.Signature = sig
 		node.Doc = w.leadingComments(outer)
@@ -107,6 +136,14 @@ func (w *walker) cItem(n *sitter.Node, sc scope, outer *sitter.Node, prefix, acc
 		}
 	}
 }
+
+// PartlyParsed marks files with a long stretch of code at file level that
+// could not be parsed: symbols and calls may be missing.
+const PartlyParsed = "partly-parsed"
+
+const partlyLines = 20
+
+var cKeywords = []string{"if", "else", "for", "while", "switch", "do", "return", "case", "goto", "sizeof"}
 
 func (w *walker) clikeChildren(n *sitter.Node, sc scope, access string) {
 	for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -122,6 +159,8 @@ func (w *walker) clikeChildren(n *sitter.Node, sc scope, access string) {
 func isRecord(t string) bool {
 	return t == "struct_specifier" || t == "class_specifier" || t == "union_specifier" || t == "enum_specifier"
 }
+
+var cComments = regexp.MustCompile(`(?s)/\*.*?\*/`)
 
 func isIncludeGuard(name string) bool {
 	u := strings.ToUpper(name)

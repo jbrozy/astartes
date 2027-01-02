@@ -10,6 +10,8 @@ var declMacros = []*regexp.Regexp{
 	regexp.MustCompile(`\b(?:class|struct|union)\s+([A-Z][A-Z0-9_]{2,}(?:\([^()\n]*\))?)\s+[A-Za-z_][\w:]*\s*(?:final\s*)?[:{]`),
 	regexp.MustCompile(`(?m)^[ \t]*([A-Z][A-Z0-9_]*_(?:EXPORT|EXTERN|API|PUBLIC|DECL|IMPORT|INLINE|UNUSED))\s+[A-Za-z_]`),
 	regexp.MustCompile(`[\w)\]]\s+((?:ABSL_)?(?:(?:PT_)?GUARDED_BY|LOCKS_EXCLUDED|(?:EXCLUSIVE|SHARED)_(?:LOCKS_REQUIRED|LOCK_FUNCTION|TRYLOCK_FUNCTION)|UNLOCK_FUNCTION|REQUIRES(?:_SHARED)?|EXCLUDES|ACQUIRED_(?:AFTER|BEFORE)|LOCK_RETURNED)\([^()\n]*\))`),
+	// enumerators and declarations: NAME LIB_DEPRECATED(8.3.0, "use X") = 3,
+	regexp.MustCompile(`[\w)]\s+([A-Z][A-Z0-9_]*DEPRECATED\([^()\n]*\))\s*[=,;}]`),
 }
 
 // maskMacros returns the source to parse and the blanked ranges.

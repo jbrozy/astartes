@@ -39,7 +39,7 @@ const (
 
 // Version changes whenever extraction output changes; a different stored
 // version triggers a full re-index.
-const Version = "18"
+const Version = "19"
 
 // maxBody caps the raw text kept per node for pattern detection.
 const maxBody = 32 * 1024
@@ -233,29 +233,36 @@ func (p *Parser) Parse(ctx context.Context, lang Lang, relPath string, src []byt
 		return nil, fmt.Errorf("unsupported language %q", lang)
 	}
 	p.p.SetLanguage(tl)
-	masked, macros := maskMacros(lang, src)
-	tree, err := p.p.ParseCtx(ctx, nil, masked)
+	tree, macros, hidden, err := p.parseTree(ctx, lang, src)
 	if err != nil {
 		return nil, err
 	}
 	defer tree.Close()
 	w, file := newWalk(lang, relPath, src, tree.RootNode(), "")
 	refs, todos := w.collectRefs(tree.RootNode())
-	for _, m := range macros {
-		for _, t := range identTok.FindAllIndex(src[m[0]:m[1]], -1) {
-			name, ln := string(src[m[0]+t[0]:m[0]+t[1]]), 1+bytes.Count(src[:m[0]+t[0]], []byte("\n"))
-			r := refs[name]
-			if r == nil {
-				r = &Ref{}
-				refs[name] = r
-			}
-			r.Count++
-			if !slices.Contains(r.Lines, ln) && len(r.Lines) < maxRefLines {
-				r.Lines = append(r.Lines, ln)
-				slices.Sort(r.Lines)
-			}
+	addRef := func(start, end int) {
+		name, ln := string(src[start:end]), 1+bytes.Count(src[:start], []byte("\n"))
+		r := refs[name]
+		if r == nil {
+			r = &Ref{}
+			refs[name] = r
+		}
+		r.Count++
+		if !slices.Contains(r.Lines, ln) && len(r.Lines) < maxRefLines {
+			r.Lines = append(r.Lines, ln)
+			slices.Sort(r.Lines)
 		}
 	}
+	for _, m := range macros {
+		for _, t := range identTok.FindAllIndex(src[m[0]:m[1]], -1) {
+			addRef(m[0]+t[0], m[0]+t[1])
+		}
+	}
+	hiddenWords(src, hidden, func(h hiddenWord) {
+		if h.seg == segCode {
+			addRef(h.start, h.end)
+		}
+	})
 	return &Result{File: file, Symbols: w.out, Refs: refs, Todos: todos, Sites: w.sites}, nil
 }
 
@@ -348,7 +355,9 @@ type walker struct {
 	selfType string
 	// externC is set inside extern "C" { ... } blocks.
 	externC bool
-	sites   []CallSite
+	// broken is set inside code that could not be parsed.
+	broken bool
+	sites  []CallSite
 	// scopes holds the types of the variables that a Go statement in goScopes
 	// declares, by its start.
 	scopes map[uint32]typeEnv
@@ -435,13 +444,39 @@ func (w *walker) signature(n, body *sitter.Node) string {
 	if body != nil {
 		end = body.StartByte()
 	}
-	s := string(w.src[n.StartByte():end])
-	s = collapse(s)
+	s := collapse(w.withoutComments(n, end))
 	s = strings.TrimRight(s, " {:;=")
 	if len(s) > 400 {
 		s = model.Truncate(s, 400)
 	}
 	return s
+}
+
+// withoutComments returns the source of n up to end. Comments between
+// parameters would be taken for a part of them.
+func (w *walker) withoutComments(n *sitter.Node, end uint32) string {
+	var b strings.Builder
+	pos := n.StartByte()
+	var visit func(*sitter.Node)
+	visit = func(x *sitter.Node) {
+		for i := 0; i < int(x.ChildCount()); i++ {
+			c := x.Child(i)
+			if c.StartByte() >= end {
+				return
+			}
+			switch c.Type() {
+			case "comment", "line_comment", "block_comment":
+				b.Write(w.src[pos:c.StartByte()])
+				b.WriteByte(' ')
+				pos = min(c.EndByte(), end)
+			default:
+				visit(c)
+			}
+		}
+	}
+	visit(n)
+	b.Write(w.src[pos:end])
+	return b.String()
 }
 
 // leadingComments collects comments directly above n (no blank-line gap).

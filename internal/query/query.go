@@ -1318,6 +1318,20 @@ func capStr(l []string, n int) string {
 
 // ---- Status ----
 
+// partlyParsed lists the files, of the given ones or of all, in which a longer
+// stretch of code could not be parsed.
+func (e *Engine) partlyParsed(only map[string]bool) []string {
+	files, _ := e.st.AllFiles()
+	var out []string
+	for _, f := range files {
+		if slices.Contains(f.Modifiers, parser.PartlyParsed) && (only == nil || only[f.Path]) {
+			out = append(out, f.Path)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Status reports index statistics.
 func (e *Engine) Status() string {
 	st, err := e.st.Stats()
@@ -1334,6 +1348,10 @@ func (e *Engine) Status() string {
 		langs = append(langs, fmt.Sprintf("%s %d", k, v))
 	}
 	sort.Strings(langs)
-	return fmt.Sprintf("root: %s\nfiles: %d (%s)\nnodes: %d (%s)\nvectors: %d, embedder: %s\n%slast tree build: %s\n",
-		e.ix.Root(), st.Files, strings.Join(langs, ", "), st.Nodes, strings.Join(kinds, ", "), st.Vectors, e.emb.Name(), e.lspStatus(st.ByLang), e.st.Meta("tree"))
+	partly := ""
+	if p := e.partlyParsed(nil); len(p) > 0 {
+		partly = fmt.Sprintf("partly parsed, symbols and calls may be missing: %d files (%s)\n", len(p), capStr(p, 10))
+	}
+	return fmt.Sprintf("root: %s\nfiles: %d (%s)\n%snodes: %d (%s)\nvectors: %d, embedder: %s\n%slast tree build: %s\n",
+		e.ix.Root(), st.Files, strings.Join(langs, ", "), partly, st.Nodes, strings.Join(kinds, ", "), st.Vectors, e.emb.Name(), e.lspStatus(st.ByLang), e.st.Meta("tree"))
 }

@@ -827,6 +827,9 @@ func (r *refactoring) syntactic(f *refFile, o *parser.Occurrence) (verdict, stri
 			}
 		}
 	}
+	if o.Inactive {
+		return maybe, "in a branch of #if that could not be parsed with the rest"
+	}
 	switch o.Role {
 	case parser.RoleDef:
 		if s := defAt(f, o, r.name); s != nil {

@@ -87,7 +87,7 @@ astartes undo                                                                   
 |---|---|
 | `summary` | Counts for all checks |
 | `unused` | Never-referenced functions, methods, macros and types. Scope- and language-aware; skips entry points, tests, overrides, trait impls, framework decorators and `extern "C"` |
-| `arity` | Call sites whose argument count no candidate target accepts. Handles defaults, variadics, `self`, constructors and macros. Each hit is confirmed like a refactoring site; `(receiver type unknown)` marks those that rest on a distinctive name alone. Calls that may mean something else are only counted |
+| `arity` | Call sites whose argument count no candidate target accepts. Handles defaults, variadics, `self`, constructors, macros and macro arguments that expand to several arguments. Each hit is confirmed like a refactoring site; `(receiver type unknown)` marks those that rest on a distinctive name alone. Calls that may mean something else are only counted |
 | `hotspots` | Complexity, length, fan-in/fan-out, largest types |
 | `cycles` | Import/include cycles (Tarjan SCC; Go at package level) |
 | `duplicates` | Functions with identical bodies |
@@ -274,5 +274,7 @@ It needs `claude`, Go, Rust, CMake and a C/C++ compiler. Runs use your Claude ac
 ## Limitations
 
 - Without a language server, type inference is local and heuristic, not a full type checker. Generics, trait objects, macros generating code, reflection and runtime-registered callbacks are only partly visible. When a type cannot be inferred, resolution falls back to name matching.
+- In C and C++, an `#if` that cuts through a statement is reduced to its first active branch if the file cannot be parsed otherwise. Calls and definitions in the other branches are then missing from the call graph, and `refactor` lists unclear places there as uncertain. `status` and `verify` name files that are still only partly parsed.
+- `arity` expands macro arguments only for calls that do not seem to fit, so a call with too many arguments can go unnoticed if it passes such a macro.
 - `unused` for libraries reports the public API under `public`. Treat `private` hits as high confidence.
 - The ONNX embedder supports WordPiece tokenizers only.
