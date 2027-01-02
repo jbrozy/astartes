@@ -52,7 +52,14 @@ Views of `explore`:
 
 Claude Code loads `references` and `refactor` at session start and the other tools on demand (`anthropic/alwaysLoad`), because every definition costs context in every session.
 
-`explore`, `search`, `verify` and `analyze` accept `max_tokens` (answer cap, default 6000). If a read-only answer is identical to one already sent in this session, a one-line note is sent instead; asking once more sends it again.
+`explore`, `search`, `verify` and `analyze` accept `max_tokens` (answer cap, default 6000). If a read-only answer is identical to one already sent in this session, a one-line note is sent instead; asking once more sends it again. Short function bodies already sent are not repeated as helpers of another symbol.
+
+### Guidance for the agent
+
+- **Tool descriptions** say when to use a tool and when another one is better, with good and bad example queries. Only the instructions and the two upfront tools cost context in every session (about 800 tokens; a test keeps them below 1000).
+- **Next step:** if there is a clearly better next step, an answer ends with one line `next: …`. After an edit by hand that changed the signature of something that is called, or removed a symbol whose name is still used, it suggests `verify`, once until `verify` is run. `refactor` verifies itself and causes no such line. Three `view: "source"` calls or three searches in a row, and the list of unused symbols, bring one tip each per session. There is no separate tool for this, because it would cost a definition and a turn.
+- **Prompt templates** (MCP prompts) start a whole workflow. In Claude Code: `/mcp__astartes__understand <target>`, `/mcp__astartes__change <task>`, `/mcp__astartes__review [git ref]` and `/mcp__astartes__cleanup [path]`. They cost nothing until used.
+- **Skill:** [`.claude/skills/astartes`](.claude/skills/astartes/SKILL.md) has the same workflows for the agent, and [query examples](.claude/skills/astartes/references/queries.md) with their results. Copy the directory into the `.claude/skills` of a project, or into `~/.claude/skills`.
 
 Targets accept the ids the tools print (`src/a.py#Cls.method`, `file:src/a.py`, `dir:src`), plain paths, `path:line` or symbol names.
 
@@ -193,9 +200,9 @@ internal/lsp        client for gopls, rust-analyzer, clangd, pyright
 internal/store      SQLite (nodes, calls, callsites, bases, imports, refs,
                     patterns, FTS5) + in-memory vector index
 internal/query      lookups, type evaluation, analyses, context packing,
-                    verify, session dedupe
+                    verify, session dedupe, next-step suggestions
 internal/txn        all-or-nothing writes of several files, undo
-internal/mcpserver  MCP tool definitions
+internal/mcpserver  MCP tool definitions, prompt templates
 internal/config     astartes.json
 ```
 
@@ -267,7 +274,7 @@ Most of the +12% comes from one run that wrote about three times as much to the 
 
 **The gains depend on permissions.** Runs use `acceptEdits`, where `sed -i` and `perl -pi` need an approval that nobody gives, while the ASTartes tools are allowed. In every baseline refactoring run Claude tried such a bulk edit, was denied, and then edited the places one by one (22 turns on average instead of 3). Where these commands are allowed, expect a smaller gain; that is not measured. There are no held-out refactoring tasks either. The caller tasks are affected too: in 29 of 30 baseline runs at least one command was denied, mostly `awk` or `python3` scripts and combined greps, against none in the 30 runs with ASTartes.
 
-Claude used ASTartes for the caller and refactoring tasks and plain grep/Read for the others. The total therefore depends on the mix of tasks. The tasks are small; long sessions and other models are not measured.
+Claude used ASTartes for the caller and refactoring tasks and plain grep/Read for the others. The total therefore depends on the mix of tasks. The tasks are small; long sessions and other models are not measured. The runs predate the longer tool descriptions, the `next:` lines and the current skill.
 
 It needs `claude`, Go, Rust, CMake and a C/C++ compiler. Runs use your Claude account. User settings, plugins and other MCP servers are switched off in both arms. Add `mcp` to `--arms` to measure the server without the skill. Interrupted runs continue with `--out`. The report gives cost, tokens, turns and solve rate with a confidence interval over tasks.
 

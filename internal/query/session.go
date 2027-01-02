@@ -11,13 +11,14 @@ import (
 // requests cost (almost) no tokens: an identical answer to an identical
 // request is replaced by a one-line note, and context packs skip bodies
 // the client has already seen. It also remembers the change-log position
-// of the last verify.
+// of the last verify, and what Next needs to suggest the next step.
 type Session struct {
 	mu        sync.Mutex
 	sent      map[string]sentEntry // request key -> answer hash
 	bodies    map[string]bool      // "path:start-end#hash" shown in full
 	verifySeq uint64
 	calls     int
+	advice    advice
 }
 
 type sentEntry struct {

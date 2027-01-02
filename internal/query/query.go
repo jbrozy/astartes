@@ -459,6 +459,24 @@ type SearchOptions struct {
 	Limit int
 }
 
+// filters names the filters that are set, for answers without a hit.
+func (o SearchOptions) filters() string {
+	var l []string
+	if len(o.Kinds) > 0 {
+		l = append(l, "kinds="+strings.Join(o.Kinds, ","))
+	}
+	if o.Path != "" {
+		l = append(l, "path="+o.Path)
+	}
+	if o.Lang != "" {
+		l = append(l, "lang="+o.Lang)
+	}
+	if len(l) == 0 {
+		return ""
+	}
+	return " with " + strings.Join(l, " ")
+}
+
 // Search runs a hybrid (BM25 + vector) search.
 func (e *Engine) Search(q string, o SearchOptions) string {
 	f := store.Filter{Prefix: strings.TrimPrefix(o.Path, "./"), Lang: o.Lang}
@@ -470,7 +488,7 @@ func (e *Engine) Search(q string, o SearchOptions) string {
 	}
 	hits := e.search(q, f, o.Limit)
 	if len(hits) == 0 {
-		return "no results"
+		return "no results" + o.filters() + "\n"
 	}
 	var b strings.Builder
 	for _, h := range hits {
@@ -576,7 +594,7 @@ func (e *Engine) FindSymbol(name string, fuzzy bool, o SearchOptions) string {
 		}
 	}
 	if len(out) == 0 {
-		return fmt.Sprintf("no symbol named %q", name)
+		return fmt.Sprintf("no symbol named %q%s; try a shorter part of the name, or by=meaning with a description\n", name, o.filters())
 	}
 	return strings.Join(out, "\n") + "\n"
 }
