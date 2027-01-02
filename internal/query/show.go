@@ -30,7 +30,11 @@ func (e *Engine) Show(ctx context.Context, sess *Session, target string, o ShowO
 		if o.End > 0 {
 			o.Start = max(o.Start, 1)
 		}
-		return e.Source(target, o.Start, o.End, 0)
+		out := e.Source(target, o.Start, o.End, 0)
+		if o.Start == 0 {
+			e.sentSource(sess, target, out, o.Budget)
+		}
+		return out
 	case "describe":
 		return e.Describe(ctx, target, false)
 	case "callers", "callees":
@@ -55,4 +59,14 @@ func (e *Engine) Show(ctx context.Context, sess *Session, target string, o ShowO
 		return e.Explore(ns[0].ID, o.Depth)
 	}
 	return e.Context(ctx, sess, target, o.Budget)
+}
+
+// sentSource remembers the body of a symbol sent by view=source, so that a
+// context pack does not repeat it as a helper.
+func (e *Engine) sentSource(sess *Session, target, out string, budget int) {
+	n, _ := e.one(target)
+	if n == nil || !n.Kind.IsCallable() || n.Lines() > maxHelper || budget > 0 && EstimateTokens(out) > budget {
+		return
+	}
+	sess.markBody(bodyKey(n))
 }

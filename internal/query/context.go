@@ -177,12 +177,20 @@ func (e *Engine) Context(ctx context.Context, sess *Session, target string, budg
 
 		// small callee bodies
 		for _, c := range callees {
-			if c.Lines() <= 15 && c.Kind.IsCallable() {
+			if c.Lines() <= maxHelper && c.Kind.IsCallable() {
 				p.addBody(pri+7, sess, e, c, "helper")
 			}
 		}
 	}
 	return p.render()
+}
+
+// maxHelper is the length in lines up to which the body of a callee is included.
+const maxHelper = 15
+
+// bodyKey identifies a version of a symbol's source within a session.
+func bodyKey(n *model.Node) string {
+	return fmt.Sprintf("%s:%d-%d#%s", n.Path, n.StartLine, n.EndLine, n.Hash)
 }
 
 func filepathDir(p string) string { return filepath.ToSlash(filepath.Dir(p)) }
@@ -267,7 +275,7 @@ func (p *packer) add(pri int, text string) {
 // received are only named; the target's own body is always sent, because the
 // client may have dropped the earlier answer from its context.
 func (p *packer) addBody(pri int, sess *Session, e *Engine, n *model.Node, label string) {
-	key := fmt.Sprintf("%s:%d-%d#%s", n.Path, n.StartLine, n.EndLine, n.Hash)
+	key := bodyKey(n)
 	if label == "helper" && sess.shownBody(key) {
 		p.add(pri, fmt.Sprintf("helper %s %s: shown earlier; explore it to see it again\n", n.ID, lines(n)))
 		return

@@ -162,7 +162,11 @@ func (e *Engine) named(name, prefix string, limit int) string {
 		}
 	}
 	if files == 0 {
-		return fmt.Sprintf("no references to %q\n", name)
+		in := ""
+		if prefix != "" {
+			in = " in " + prefix
+		}
+		return fmt.Sprintf("no references to %q%s; strings and comments are not covered, grep finds those\n", name, in)
 	}
 	return fmt.Sprintf("%q: %d occurrences in %d files\n", name, total, files) + b.String()
 }

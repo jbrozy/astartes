@@ -53,6 +53,7 @@ type Indexer struct {
 	mu    sync.Mutex // serialises sync runs
 	ig    *ignorer
 	ready chan struct{}
+	start atomic.Uint64 // position in the change log after the first sync
 	once  sync.Once
 	gen   atomic.Uint64 // bumped on every index write
 
@@ -148,7 +149,17 @@ func (ix *Indexer) Close() error {
 }
 
 // MarkReady signals that the initial sync finished.
-func (ix *Indexer) markReady() { ix.once.Do(func() { close(ix.ready) }) }
+func (ix *Indexer) markReady() {
+	ix.once.Do(func() {
+		_, seq := ix.Changes(^uint64(0))
+		ix.start.Store(seq)
+		close(ix.ready)
+	})
+}
+
+// StartSeq is the position in the change log after the first sync. Changes up
+// to it were made before this process started.
+func (ix *Indexer) StartSeq() uint64 { return ix.start.Load() }
 
 // WaitReady blocks until the first sync completed or ctx ends.
 func (ix *Indexer) WaitReady(ctx context.Context) error {
